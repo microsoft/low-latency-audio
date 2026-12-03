@@ -118,7 +118,7 @@ StreamObject::~StreamObject()
     //
     // In cases where WaitForPendingRequests() is never called, m_pendingRequests will have a value of 1; therefore, this state is determined using m_pendingRequestsRundown.
     //
-    ASSERT(InterlockedCompareExchange(&m_pendingRequests, 0, 0) == (m_pendingRequestsRundown ? 0 : 1));
+    ASSERT(InterlockedCompareExchange(&m_pendingRequests, 0, 0) == ((m_pendingRequestsRundown == TRUE) ? 0 : 1));
 
     TerminateMixingEngineThread();
 
@@ -208,12 +208,19 @@ NTSTATUS StreamObject::WaitForPendingRequests()
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, pending requests %ld", InterlockedCompareExchange(&m_pendingRequests, 0, 0) - 1);
 
+    //
+    // While the following document specifies a timeout of 5 minutes, we will set it to 5 seconds—a more realistic duration for an audio driver.
+    // https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/canceling-irps
+    //
     LARGE_INTEGER timeout;
     timeout.QuadPart = -5000LL * 10000LL; // 5 seconds
 
-    ASSERT(!m_pendingRequestsRundown);
-    m_pendingRequestsRundown = true;
-    DecrementPendingRequests();
+    const LONG alreadyRundown = InterlockedCompareExchange(&m_pendingRequestsRundown, TRUE, FALSE);
+    ASSERT(alreadyRundown == FALSE);
+    if (alreadyRundown == FALSE)
+    {
+        DecrementPendingRequests();
+    }
     if (KeWaitForSingleObject(&m_noPendingRequestEvent, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT)
     {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! timeout occurred during the wait operation, pending requests %ld", InterlockedCompareExchange(&m_pendingRequests, 0, 0));

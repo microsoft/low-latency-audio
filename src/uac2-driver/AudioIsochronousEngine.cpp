@@ -3253,6 +3253,24 @@ AudioIsochronousEngine::StreamSetDataFormat(
         ULONG         desiredBytesPerSampleOut = m_audioStreamPropertySet.OutputProperty.BytesPerSample;
         ULONG         desiredValidBitsPerSampleOut = m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample;
 
+        auto deleteDataFormats = wil::scope_exit([&]() {
+            ACXDATAFORMAT * dataFormats[] = {
+                &inputDataFormatBeforeChange,
+                &outputDataFormatBeforeChange,
+                &inputDataFormatAfterChange,
+                &outputDataFormatAfterChange,
+            };
+
+            for (ACXDATAFORMAT * dataFormat : dataFormats)
+            {
+                if (*dataFormat != nullptr)
+                {
+                    WdfObjectDelete(*dataFormat);
+                    *dataFormat = nullptr;
+                }
+            }
+        });
+
         status = GetCurrentDataFormat(true, inputDataFormatBeforeChange);
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
@@ -3839,6 +3857,24 @@ NTSTATUS AudioIsochronousEngine::ChangeSampleRate(
     ACXDATAFORMAT inputDataFormatAfterChange = nullptr;
     ACXDATAFORMAT outputDataFormatAfterChange = nullptr;
 
+    auto deleteDataFormats = wil::scope_exit([&]() {
+        ACXDATAFORMAT * dataFormats[] = {
+            &inputDataFormatBeforeChange,
+            &outputDataFormatBeforeChange,
+            &inputDataFormatAfterChange,
+            &outputDataFormatAfterChange,
+        };
+
+        for (ACXDATAFORMAT * dataFormat : dataFormats)
+        {
+            if (*dataFormat != nullptr)
+            {
+                WdfObjectDelete(*dataFormat);
+                *dataFormat = nullptr;
+            }
+        }
+    });
+
     if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
     {
         status = GetCurrentDataFormat(true, inputDataFormatBeforeChange);
@@ -3920,6 +3956,24 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
         ACXDATAFORMAT outputDataFormatBeforeChange = nullptr;
         ACXDATAFORMAT inputDataFormatAfterChange = nullptr;
         ACXDATAFORMAT outputDataFormatAfterChange = nullptr;
+
+        auto deleteDataFormats = wil::scope_exit([&]() {
+            ACXDATAFORMAT * dataFormats[] = {
+                &inputDataFormatBeforeChange,
+                &outputDataFormatBeforeChange,
+                &inputDataFormatAfterChange,
+                &outputDataFormatAfterChange,
+            };
+
+            for (ACXDATAFORMAT * dataFormat : dataFormats)
+            {
+                if (*dataFormat != nullptr)
+                {
+                    WdfObjectDelete(*dataFormat);
+                    *dataFormat = nullptr;
+                }
+            }
+        });
 
         AcquireStreamWaitLock();
 
@@ -4215,6 +4269,23 @@ NTSTATUS AudioIsochronousEngine::ReleaseAsioOwnership(
             ACXDATAFORMAT inputDataFormatAfterChange = nullptr;
             ACXDATAFORMAT outputDataFormatAfterChange = nullptr;
 
+            auto deleteDataFormats = wil::scope_exit([&]() {
+                ACXDATAFORMAT * dataFormats[] = {
+                    &inputDataFormatBeforeChange,
+                    &outputDataFormatBeforeChange,
+                    &inputDataFormatAfterChange,
+                    &outputDataFormatAfterChange,
+                };
+
+                for (ACXDATAFORMAT * dataFormat : dataFormats)
+                {
+                    if (*dataFormat != nullptr)
+                    {
+                        WdfObjectDelete(*dataFormat);
+                        *dataFormat = nullptr;
+                    }
+                }
+            });
             if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
             {
                 status = GetCurrentDataFormat(true, inputDataFormatBeforeChange);

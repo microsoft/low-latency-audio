@@ -570,7 +570,7 @@ class StreamObject
     //
     LONG   m_pendingRequests{1};
     KEVENT m_noPendingRequestEvent{};
-    bool   m_pendingRequestsRundown{false};
+    LONG   m_pendingRequestsRundown{FALSE};
 
     volatile ULONG m_streamStatus{toInt(StreamStatuses::NotStable)};
     bool           m_feedbackStable{false};
