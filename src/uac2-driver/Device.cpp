@@ -1673,11 +1673,9 @@ USBAudioAcxDriverStreamGetCurrentTimeUs(
 NONPAGED_CODE_SEG
 _Use_decl_annotations_
 VOID USBAudioAcxDriverEvtIsoRequestContextCleanup(
-    WDFOBJECT request
+    WDFOBJECT /* request */
 )
 {
-    PISOCHRONOUS_REQUEST_CONTEXT requestContext;
-
     //
     // EvtCleanupCallback for WDFDEVICE is always called at PASSIVE_LEVEL
     //
@@ -1687,9 +1685,10 @@ VOID USBAudioAcxDriverEvtIsoRequestContextCleanup(
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    requestContext = GetIsochronousRequestContext(request);
-
     // Do not release it here, but do it with ProcessTransferOut / ProcessTransferIn.
+    //
+    // PISOCHRONOUS_REQUEST_CONTEXT requestContext = GetIsochronousRequestContext(request);
+    //
     // if ((requestContext != nullptr) && (requestContext->transferObject != nullptr))
     // {
     //     requestContext->transferObject->Free();
@@ -2761,11 +2760,13 @@ Return Value:
     requestContext->ReleaseWorkItem = nullptr;
     WdfSpinLockRelease(requestContext->IsochronousRequestSpinLock);
 
+    ASSERT((audioIsochronousEngine != nullptr) && (streamObject != nullptr) && (transferObject != nullptr) && (releaseWorkItem != nullptr));
+
     if ((audioIsochronousEngine != nullptr) && (streamObject != nullptr) && (transferObject != nullptr))
     {
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, %p", requestContext);
 
-        audioIsochronousEngine->IsoRequestCompletionRoutine(completionParams, transferObject);
+        audioIsochronousEngine->IsoRequestCompletionRoutine(completionParams, streamObject, transferObject);
 
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
     }

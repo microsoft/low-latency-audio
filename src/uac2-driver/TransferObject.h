@@ -74,10 +74,6 @@ class TransferObject
         _In_ ULONG  maxXferSize
     );
 
-    __drv_maxIRQL(DISPATCH_LEVEL)
-    NONPAGED_CODE_SEG
-    void Free();
-
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     NTSTATUS
@@ -117,11 +113,6 @@ class TransferObject
     NONPAGED_CODE_SEG
     NTSTATUS
     FreeRequest();
-
-    __drv_maxIRQL(DISPATCH_LEVEL)
-    NONPAGED_CODE_SEG
-    NTSTATUS
-    FreeUrb();
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
@@ -318,6 +309,10 @@ class TransferObject
     );
 
   private:
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    void Free();
+
     static __drv_maxIRQL(PASSIVE_LEVEL)
     NONPAGED_CODE_SEG
     EVT_WDF_WORKITEM EvtWorkItemFunction;

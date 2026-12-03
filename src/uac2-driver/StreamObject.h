@@ -150,6 +150,18 @@ class StreamObject
     NONPAGED_CODE_SEG
     LONG Release();
 
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    void IncrementPendingRequests();
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    void DecrementPendingRequests();
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    NTSTATUS WaitForPendingRequests();
+
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     void ResetNextMeasureFrames(
@@ -197,11 +209,6 @@ class StreamObject
     PAGED_CODE_SEG
     NTSTATUS
     CancelRequestAll();
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    NTSTATUS
-    Cleanup();
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
@@ -557,8 +564,13 @@ class StreamObject
     TransferObject *     m_transferObjectFeedback[UAC_MAX_IRP_NUMBER]{};
     MixingEngineThread * m_mixingEngineThread{nullptr};
 
-    LONG   m_pendingIrps{0};
-    KEVENT m_noPendingIrpEvent{0};
+    //
+    // If StopIsoStream is invoked for error handling before any requests have been sent, a decrement operation will occur before any corresponding increment.
+    // For this reason, the initial value of m_pendingRequests is set to 1.
+    //
+    LONG   m_pendingRequests{1};
+    KEVENT m_noPendingRequestEvent{};
+    bool   m_pendingRequestsRundown{false};
 
     volatile ULONG m_streamStatus{toInt(StreamStatuses::NotStable)};
     bool           m_feedbackStable{false};

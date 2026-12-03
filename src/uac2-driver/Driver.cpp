@@ -120,6 +120,7 @@ Return Value:
 
     WDF_DRIVER_CONFIG_INIT(&config, USBAudioAcxDriverEvtDeviceAdd);
     config.EvtDriverUnload = USBAudioAcxDriverEvtDriverUnload;
+	config.DriverPoolTag = DRIVER_POOL_TAG;
 
     //
     // Create a framework driver object to represent our driver.

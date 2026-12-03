@@ -129,12 +129,31 @@ NONPAGED_CODE_SEG
 TransferObject::~TransferObject()
 {
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
+
+    ASSERT(InterlockedCompareExchange(&m_requestState, 0, 0) != toLONG(RequestState::InFlight));
+
     Free();
 
     if (m_releaseWorkItem != nullptr)
     {
         WdfObjectDelete(m_releaseWorkItem);
         m_releaseWorkItem = nullptr;
+    }
+
+    if (m_spinLock != nullptr)
+    {
+        WdfSpinLockAcquire(m_spinLock);
+    }
+    if (m_request != nullptr)
+    {
+        WdfObjectDelete(m_request);
+        m_request = nullptr;
+    }
+    if (m_spinLock != nullptr)
+    {
+        WdfSpinLockRelease(m_spinLock);
+        WdfObjectDelete(m_spinLock);
+        m_spinLock = nullptr;
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
@@ -175,6 +194,12 @@ TransferObject::AttachDataBuffer(
 
     PAGED_CODE();
 
+    //
+    // This must be called immediately after the object is created.
+    //
+    ASSERT((m_urbMemory == nullptr) && (m_dataBufferMdl == nullptr));
+    ASSERT((m_numIsoPackets == 0) && (m_isoPacketSize == 0) && (m_maxXferSize == 0));
+
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, m_index = %u, numIsoPackets = %u, isoPacketSize = %u, maxXferSize = %u", m_index, numIsoPackets, isoPacketSize, maxXferSize);
 
     IF_TRUE_ACTION_JUMP(numIsoPackets == 0, status = STATUS_INVALID_PARAMETER, AttachDataBuffer_Exit);
@@ -190,7 +215,7 @@ AttachDataBuffer_Exit:
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
 
-    return STATUS_SUCCESS;
+    return status;
 }
 
 _Use_decl_annotations_
@@ -212,9 +237,7 @@ void TransferObject::Free()
 
     if (m_urbMemory != nullptr)
     {
-        // The UrbMemory allocated by WdfUsbTargetDeviceCreateIsochUrb() should not be freed manually; it is managed by the WDF framework.
-        // Freeing it in the driver will cause a BSOD.
-        // WdfObjectDelete(m_urbMemory);
+        WdfObjectDelete(m_urbMemory);
         m_urbMemory = nullptr;
         m_urb = nullptr;
     }
@@ -262,6 +285,17 @@ TransferObject::SetUrbIsochronousParametersInput(
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, startFrame = %u, asap = %!bool!, NumPackets = %u, PacketSize = %u, maxXferSize = %u, m_index = %u", startFrame, asap, m_numIsoPackets, m_isoPacketSize, m_maxXferSize, m_index);
 
+    //
+    // The previous request must already have been deleted by its completion processing (FreeRequest).
+    // Never delete m_request here: it may still be owned by the I/O target or by a running completion routine.
+    // This check is done before the scope_exit below so that a request this function did not create is never deleted.
+    //
+    if (m_request != nullptr)
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! m_request %p is still alive, m_index = %u", m_request, m_index);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
     auto setUrbIsochronousParametersInScope = wil::scope_exit([&]() {
         if (!NT_SUCCESS(status))
         {
@@ -294,7 +328,6 @@ TransferObject::SetUrbIsochronousParametersInput(
     RETURN_NTSTATUS_IF_TRUE_ACTION(pipe == nullptr, status = STATUS_INVALID_PARAMETER, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_audioIsochronousEngine->GetContiguousMemory() == nullptr, status = STATUS_UNSUCCESSFUL, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_dataBuffer == nullptr, status = STATUS_INVALID_PARAMETER, status);
-    RETURN_NTSTATUS_IF_TRUE_ACTION(m_request != nullptr, status = STATUS_UNSUCCESSFUL, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_numIsoPackets == 0, status = STATUS_UNSUCCESSFUL, status);
 
     // Since the context set by WdfDeviceInitSetRequestAttributes() is not applied to the request created here, a new ISOCHRONOUS_REQUEST_CONTEXT is set.
@@ -338,7 +371,6 @@ TransferObject::SetUrbIsochronousParametersInput(
             // Allocate memory for URB.
             //
             WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-            attributes.ParentObject = m_request; // Specifying m_deviceContext->UsbDevice causes a DRIVER_IRQL_NOT_LESS_OR_EQUAL (d1) BSOD in USBXHCI.SYS.
             status = WdfUsbTargetDeviceCreateIsochUrb(m_deviceContext->UsbDevice, &attributes, m_numIsoPackets, &m_urbMemory, nullptr);
 
             if (!NT_SUCCESS(status))
@@ -441,6 +473,15 @@ TransferObject::SetUrbIsochronousParametersOutput(
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, startFrame = %u, asap = %!bool!, NumPackets = %u, PacketSize = %u, maxXferSize = %u, m_index = %u", startFrame, asap, m_numIsoPackets, m_isoPacketSize, m_maxXferSize, m_index);
 
+    //
+    // See SetUrbIsochronousParametersInput: m_request must not exist here and must never be deleted by this function.
+    //
+    if (m_request != nullptr)
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! m_request %p is still alive, m_index = %u", m_request, m_index);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
     auto setUrbIsochronousParametersOutScope = wil::scope_exit([&]() {
         if (!NT_SUCCESS(status))
         {
@@ -473,7 +514,6 @@ TransferObject::SetUrbIsochronousParametersOutput(
     RETURN_NTSTATUS_IF_TRUE_ACTION(pipe == nullptr, status = STATUS_INVALID_PARAMETER, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_audioIsochronousEngine->GetContiguousMemory() == nullptr, status = STATUS_UNSUCCESSFUL, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_dataBuffer == nullptr, status = STATUS_INVALID_PARAMETER, status);
-    RETURN_NTSTATUS_IF_TRUE_ACTION(m_request != nullptr, status = STATUS_UNSUCCESSFUL, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_numIsoPackets == 0, status = STATUS_UNSUCCESSFUL, status);
 
     // The context set by WdfDeviceInitSetRequestAttributes() is not applied to the request created here, so a new ISOCHRONOUS_REQUEST_CONTEXT is set.
@@ -515,7 +555,6 @@ TransferObject::SetUrbIsochronousParametersOutput(
             // Allocate memory for URB.
             //
             WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-            attributes.ParentObject = m_request; // Specifying m_deviceContext->UsbDevice causes a DRIVER_IRQL_NOT_LESS_OR_EQUAL (d1) BSOD in USBXHCI.SYS.
             status = WdfUsbTargetDeviceCreateIsochUrb(m_deviceContext->UsbDevice, &attributes, m_numIsoPackets, &m_urbMemory, nullptr);
 
             if (!NT_SUCCESS(status))
@@ -620,6 +659,15 @@ TransferObject::SetUrbIsochronousParametersFeedback(
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, startFrame = %u, asap = %!bool!, NumPackets = %u, PacketSize = %u, maxXferSize = %u, m_index = %u", startFrame, asap, m_numIsoPackets, m_isoPacketSize, m_maxXferSize, m_index);
 
+    //
+    // See SetUrbIsochronousParametersInput: m_request must not exist here and must never be deleted by this function.
+    //
+    if (m_request != nullptr)
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! m_request %p is still alive, m_index = %u", m_request, m_index);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
     auto setUrbIsochronousParametersFeedbackScope = wil::scope_exit([&]() {
         if (!NT_SUCCESS(status))
         {
@@ -652,7 +700,6 @@ TransferObject::SetUrbIsochronousParametersFeedback(
     RETURN_NTSTATUS_IF_TRUE_ACTION(pipe == nullptr, status = STATUS_INVALID_PARAMETER, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_audioIsochronousEngine->GetContiguousMemory() == nullptr, status = STATUS_UNSUCCESSFUL, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_dataBuffer == nullptr, status = STATUS_INVALID_PARAMETER, status);
-    RETURN_NTSTATUS_IF_TRUE_ACTION(m_request != nullptr, status = STATUS_UNSUCCESSFUL, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_numIsoPackets == 0, status = STATUS_UNSUCCESSFUL, status);
 
     // The context set by WdfDeviceInitSetRequestAttributes() is not applied to the request created here, so a new ISOCHRONOUS_REQUEST_CONTEXT is set.
@@ -695,7 +742,6 @@ TransferObject::SetUrbIsochronousParametersFeedback(
             // Allocate memory for URB.
             //
             WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-            attributes.ParentObject = m_request; // Specifying m_deviceContext->UsbDevice causes a DRIVER_IRQL_NOT_LESS_OR_EQUAL (d1) BSOD in USBXHCI.SYS.
             status = WdfUsbTargetDeviceCreateIsochUrb(m_deviceContext->UsbDevice, &attributes, m_numIsoPackets, &m_urbMemory, nullptr);
 
             if (!NT_SUCCESS(status))
@@ -813,33 +859,6 @@ TransferObject::FreeRequest()
 
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
-NTSTATUS
-TransferObject::FreeUrb()
-{
-    NTSTATUS status = STATUS_SUCCESS;
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, m_index = %u", m_index);
-
-    WdfSpinLockAcquire(m_spinLock);
-    if (m_urbMemory != nullptr)
-    {
-        // The UrbMemory allocated by WdfUsbTargetDeviceCreateIsochUrb() should not be freed manually; it is managed by the WDF framework.
-        // If the driver frees it manually, a BSOD will occur.
-        // WdfObjectDelete(m_urbMemory);
-        // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "WdfObjectDelete(%p)", m_urbMemory);
-        m_urbMemory = nullptr;
-        m_urb = nullptr;
-    }
-
-    WdfSpinLockRelease(m_spinLock);
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
-
-    return status;
-}
-
-_Use_decl_annotations_
-NONPAGED_CODE_SEG
 void TransferObject::DumpUrbPacket(
     LPCSTR label
 )
@@ -940,6 +959,13 @@ TransferObject::SendIsochronousRequest(
     }
 #endif
 
+    //
+    // Count the request as outstanding before it is handed to the I/O target.
+    // The count is decremented by TransferObject::EvtWorkItemFunction after the completion routine has finished
+    // and the references held by ISOCHRONOUS_REQUEST_CONTEXT have been released, or below if WdfRequestSend fails.
+    //
+    m_streamObject->IncrementPendingRequests();
+
     InterlockedExchange(&m_requestState, toLONG(RequestState::InFlight));
     if (WdfRequestSend(m_request, WdfUsbTargetPipeGetIoTarget(pipe), WDF_NO_SEND_OPTIONS) == FALSE)
     {
@@ -975,6 +1001,12 @@ TransferObject::SendIsochronousRequest(
             transferObject = nullptr;
         }
 
+        //
+        // The request was not sent, so no completion routine will run for it.
+        // The StreamObject is still referenced by this TransferObject's owner (AudioIsochronousEngine::m_streamObject).
+        //
+        m_streamObject->DecrementPendingRequests();
+
         if (!NT_SUCCESS(status))
         {
             TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfRequestSend failed");
@@ -999,61 +1031,29 @@ TransferObject::CancelRequest()
     if (InterlockedCompareExchange(&m_requestState, toLONG(RequestState::Cancelling), toLONG(RequestState::InFlight)) == toLONG(RequestState::InFlight))
     {
         //
-        // The request may remain owned by the USB stack after WdfRequestCancelSentRequest returns.
-        // Accessing a destroyed TransferObject from the completion routine can therefore result in a use-after-free condition and trigger a system crash.
+        // Only request cancellation here. Ownership of the sent request stays with the completion path:
+        //  - ISOCHRONOUS_REQUEST_CONTEXT keeps its references to AudioIsochronousEngine / StreamObject / TransferObject
+        //    until the completion routine has run, so none of them can be destroyed while the request is outstanding.
+        //  - The completion processing deletes the request (FreeRequest) and decrements the pending request count.
+        //  - StopIsoStream() waits for the pending request count to reach zero before releasing the objects.
         //
-        // To prevent this, AudioIsochronousEngine and TransferObject are detached from ISOCHRONOUS_REQUEST_CONTEXT before issuing the cancellation request.
+        // Keep the request object valid while canceling the sent request, because the completion routine may delete it concurrently.
+        // https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/synchronizing-cancellation-of-sent-requests
         //
-        // The pointers in ISOCHRONOUS_REQUEST_CONTEXT are managed using interlocked operations.
-        // This allows the cancellation and completion paths to safely transfer ownership and prevents both paths from processing the same references.
-        //
+        WDFREQUEST request = nullptr;
+
         WdfSpinLockAcquire(m_spinLock);
         if (m_request != nullptr)
         {
-            PISOCHRONOUS_REQUEST_CONTEXT requestContext = GetIsochronousRequestContext(m_request);
-            WdfSpinLockAcquire(requestContext->IsochronousRequestSpinLock);
-            AudioIsochronousEngine * audioIsochronousEngine = requestContext->AudioIsochronousEngine;
-            StreamObject *           streamObject = requestContext->StreamObject;
-            TransferObject *         transferObject = requestContext->TransferObject;
-
-            requestContext->AudioIsochronousEngine = nullptr;
-            requestContext->StreamObject = nullptr;
-            requestContext->TransferObject = nullptr;
-            requestContext->ReleaseWorkItem = nullptr;
-            WdfSpinLockRelease(requestContext->IsochronousRequestSpinLock);
-
-            //
-            // Keep the request object valid while canceling the sent request.
-            // https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/synchronizing-cancellation-of-sent-requests
-            //
-            WDFREQUEST request = m_request;
+            request = m_request;
             WdfObjectReference(request);
-            WdfSpinLockRelease(m_spinLock);
+        }
+        WdfSpinLockRelease(m_spinLock);
 
+        if (request != nullptr)
+        {
             WdfRequestCancelSentRequest(request);
             WdfObjectDereference(request);
-
-            if (streamObject != nullptr)
-            {
-                streamObject->Release();
-                streamObject = nullptr;
-            }
-
-            if (audioIsochronousEngine != nullptr)
-            {
-                audioIsochronousEngine->Release();
-                audioIsochronousEngine = nullptr;
-            }
-
-            if (transferObject != nullptr)
-            {
-                transferObject->Release();
-                transferObject = nullptr;
-            }
-        }
-        else
-        {
-            WdfSpinLockRelease(m_spinLock);
         }
     }
 
@@ -1681,7 +1681,7 @@ VOID TransferObject::EvtWorkItemFunction(
     workItemContext->Counter = 0;
     WdfSpinLockRelease(workItemContext->SpinLock);
 
-    while (counter > 0)
+    for (LONG i = 0; i < counter; i++)
     {
         if (transferObject != nullptr)
         {
@@ -1697,6 +1697,17 @@ VOID TransferObject::EvtWorkItemFunction(
         {
             audioIsochronousEngine->Release();
         }
-        counter--;
+    }
+
+    if (streamObject != nullptr)
+    {
+        for (LONG i = 0; i < counter; i++)
+        {
+            streamObject->DecrementPendingRequests();
+        }
+    }
+    else
+    {
+        ASSERT(counter == 0);
     }
 }

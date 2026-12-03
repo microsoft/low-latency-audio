@@ -85,6 +85,8 @@ StreamObject::StreamObject(
 
     AddRef();
 
+    KeInitializeEvent(&m_noPendingRequestEvent, NotificationEvent, FALSE);
+
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = deviceContext->Device;
     status = WdfSpinLockCreate(&attributes, &m_positionSpinLock);
@@ -113,25 +115,58 @@ StreamObject::~StreamObject()
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
+    //
+    // In cases where WaitForPendingRequests() is never called, m_pendingRequests will have a value of 1; therefore, this state is determined using m_pendingRequestsRundown.
+    //
+    ASSERT(InterlockedCompareExchange(&m_pendingRequests, 0, 0) == (m_pendingRequestsRundown ? 0 : 1));
+
     TerminateMixingEngineThread();
 
-    Cleanup();
+    for (ULONG index = 0; index < UAC_MAX_IRP_NUMBER; index++)
+    {
+        if (m_inputTransferObject[index] != nullptr)
+        {
+            m_inputTransferObject[index]->Release();
+            m_inputTransferObject[index] = nullptr;
+        }
+        if (m_outputTransferObject[index] != nullptr)
+        {
+            m_outputTransferObject[index]->Release();
+            m_outputTransferObject[index] = nullptr;
+        }
+
+        if (m_transferObjectFeedback[index] != nullptr)
+        {
+            m_transferObjectFeedback[index]->Release();
+            m_transferObjectFeedback[index] = nullptr;
+        }
+    }
+
+    if (m_packetSpinLock != nullptr)
+    {
+        WdfObjectDelete(m_packetSpinLock);
+        m_packetSpinLock = nullptr;
+    }
+
+    if (m_positionSpinLock != nullptr)
+    {
+        WdfObjectDelete(m_positionSpinLock);
+        m_positionSpinLock = nullptr;
+    }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
 }
 
 NONPAGED_CODE_SEG
 _Use_decl_annotations_
-LONG StreamObject::AddRef(
-)
+LONG StreamObject::AddRef()
 {
     return InterlockedIncrement(&m_referenceCounter);
 }
 
 NONPAGED_CODE_SEG
 _Use_decl_annotations_
-LONG StreamObject::Release(
-)
+LONG StreamObject::Release()
 {
     LONG counter = InterlockedDecrement(&m_referenceCounter);
     if (counter == 0)
@@ -139,6 +174,55 @@ LONG StreamObject::Release(
         delete this;
     }
     return counter;
+}
+
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
+void StreamObject::IncrementPendingRequests()
+{
+    LONG pendingRequests = InterlockedIncrement(&m_pendingRequests);
+    ASSERT(pendingRequests > 1);
+    UNREFERENCED_PARAMETER(pendingRequests);
+}
+
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
+void StreamObject::DecrementPendingRequests()
+{
+    LONG pendingRequests = InterlockedDecrement(&m_pendingRequests);
+    ASSERT(pendingRequests >= 0);
+
+    if (pendingRequests == 0)
+    {
+        KeSetEvent(&m_noPendingRequestEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+PAGED_CODE_SEG
+_Use_decl_annotations_
+NTSTATUS StreamObject::WaitForPendingRequests()
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    PAGED_CODE();
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, pending requests %ld", InterlockedCompareExchange(&m_pendingRequests, 0, 0) - 1);
+
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = -5000LL * 10000LL; // 5 seconds
+
+    ASSERT(!m_pendingRequestsRundown);
+    m_pendingRequestsRundown = true;
+    DecrementPendingRequests();
+    if (KeWaitForSingleObject(&m_noPendingRequestEvent, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT)
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! timeout occurred during the wait operation, pending requests %ld", InterlockedCompareExchange(&m_pendingRequests, 0, 0));
+        status = STATUS_IO_TIMEOUT;
+    }
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
+
+    return status;
 }
 
 _Use_decl_annotations_
@@ -364,43 +448,6 @@ StreamObject::CancelRequestAll()
         if (m_transferObjectFeedback[index] != nullptr)
         {
             m_transferObjectFeedback[index]->CancelRequest();
-        }
-    }
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
-    return status;
-}
-
-_Use_decl_annotations_
-PAGED_CODE_SEG
-NTSTATUS
-StreamObject::Cleanup()
-{
-    NTSTATUS status = STATUS_SUCCESS;
-    PAGED_CODE();
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
-
-    for (ULONG index = 0; index < UAC_MAX_IRP_NUMBER; index++)
-    {
-        if (m_inputTransferObject[index] != nullptr)
-        {
-            m_inputTransferObject[index]->CancelRequest();
-            m_inputTransferObject[index]->Release();
-            m_inputTransferObject[index] = nullptr;
-        }
-        if (m_outputTransferObject[index] != nullptr)
-        {
-            m_outputTransferObject[index]->CancelRequest();
-            m_outputTransferObject[index]->Release();
-            m_outputTransferObject[index] = nullptr;
-        }
-
-        if (m_transferObjectFeedback[index] != nullptr)
-        {
-            m_transferObjectFeedback[index]->CancelRequest();
-            m_transferObjectFeedback[index]->Release();
-            m_transferObjectFeedback[index] = nullptr;
         }
     }
 
