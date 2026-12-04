@@ -28,13 +28,15 @@ Environment:
 
 #include "MixingEngineThread.h"
 
+class AudioIsochronousEngine;
+
 enum class StreamStatuses
 {
     NotStable = 0,
     InputStable = 1 << 0,                                                                     // 0x01
     OutputStable = 1 << 1,                                                                    // 0x02
     InputStreaming = 1 << 2,                                                                  // 0x04
-    OutputStreaming = 1 << 3,                                                                 // 0x03
+    OutputStreaming = 1 << 3,                                                                 // 0x08
     IoStable = (static_cast<ULONG>(InputStable) | static_cast<ULONG>(OutputStable)),          // 0x03
     IoStreaming = (static_cast<ULONG>(InputStreaming) | static_cast<ULONG>(OutputStreaming)), // 0x0c
     IoSteady = (static_cast<ULONG>(IoStable) | static_cast<ULONG>(IoStreaming))               // 0x0f
@@ -128,15 +130,37 @@ class StreamObject
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     StreamObject(
-        _In_ PDEVICE_CONTEXT      deviceContext,
-        _In_ const StreamStatuses ioStable,
-        _In_ const StreamStatuses ioStreaming,
-        _In_ const StreamStatuses ioSteady
+        _In_ PDEVICE_CONTEXT          deviceContext,
+        _In_ AudioIsochronousEngine * audioIsochronousEngine,
+        _In_ const StreamStatuses     ioStable,
+        _In_ const StreamStatuses     ioStreaming,
+        _In_ const StreamStatuses     ioSteady,
+        _In_ const ULONG              maxIrpNumber
     );
 
     virtual __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     ~StreamObject();
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    LONG AddRef();
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    LONG Release();
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    void IncrementPendingRequests();
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    void DecrementPendingRequests();
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    NTSTATUS WaitForPendingRequests();
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
@@ -185,11 +209,6 @@ class StreamObject
     PAGED_CODE_SEG
     NTSTATUS
     CancelRequestAll();
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    NTSTATUS
-    Cleanup();
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
@@ -332,13 +351,24 @@ class StreamObject
     NONPAGED_CODE_SEG
     void SetTerminateStream();
 
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    bool
+    IsMixingEngineThreadReady();
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    void SetMixingEngineThreadReady();
+
     static __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     StreamObject * Create(
-        _In_ PDEVICE_CONTEXT      deviceContext,
-        _In_ const StreamStatuses ioStable,
-        _In_ const StreamStatuses ioStreaming,
-        _In_ const StreamStatuses ioSteady
+        _In_ PDEVICE_CONTEXT          deviceContext,
+        _In_ AudioIsochronousEngine * audioIsochronousEngine,
+        _In_ const StreamStatuses     ioStable,
+        _In_ const StreamStatuses     ioStreaming,
+        _In_ const StreamStatuses     ioSteady,
+        _In_ const ULONG              maxIrpNumber
     );
 
   private:
@@ -403,6 +433,13 @@ class StreamObject
     void GetCompletedPacket(
         _Out_ LONGLONG & inCompletedPacket,
         _Out_ LONGLONG & outCompletedPacket
+    );
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    NONPAGED_CODE_SEG
+    void GetCompletedPacket(
+        _In_ bool        isInput,
+        _Out_ LONGLONG & completedPacket
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
@@ -491,7 +528,8 @@ class StreamObject
     static __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     void MixingEngineThreadFunction(
-        _In_ PDEVICE_CONTEXT deviceContext
+        _In_ PDEVICE_CONTEXT deviceContext,
+        _In_ WorkerThread *  thisThread
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
@@ -500,15 +538,39 @@ class StreamObject
         _In_ PDEVICE_CONTEXT deviceContext
     );
 
-    const PDEVICE_CONTEXT m_deviceContext;
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    void MixingEngineThreadMainWithoutASIO(
+        _In_ PDEVICE_CONTEXT deviceContext
+    );
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    void MixingEngineInputThreadMainWithoutASIO(
+        _In_ PDEVICE_CONTEXT deviceContext
+    );
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    void MixingEngineOutputThreadMainWithoutASIO(
+        _In_ PDEVICE_CONTEXT deviceContext
+    );
+
+    const PDEVICE_CONTEXT    m_deviceContext;
+    AudioIsochronousEngine * m_audioIsochronousEngine{nullptr};
 
     TransferObject *     m_inputTransferObject[UAC_MAX_IRP_NUMBER]{};
     TransferObject *     m_outputTransferObject[UAC_MAX_IRP_NUMBER]{};
     TransferObject *     m_transferObjectFeedback[UAC_MAX_IRP_NUMBER]{};
     MixingEngineThread * m_mixingEngineThread{nullptr};
 
-    LONG   m_pendingIrps{0};
-    KEVENT m_noPendingIrpEvent{0};
+    //
+    // If StopIsoStream is invoked for error handling before any requests have been sent, a decrement operation will occur before any corresponding increment.
+    // For this reason, the initial value of m_pendingRequests is set to 1.
+    //
+    LONG   m_pendingRequests{1};
+    KEVENT m_noPendingRequestEvent{};
+    LONG   m_pendingRequestsRundown{FALSE};
 
     volatile ULONG m_streamStatus{toInt(StreamStatuses::NotStable)};
     bool           m_feedbackStable{false};
@@ -517,7 +579,8 @@ class StreamObject
     LONG m_requirePortReset{0};
     LONG m_donePortReset{0};
 
-    LONG m_IsTerminateStream{(LONG) false};
+    LONG m_isTerminateStream{(LONG) false};
+    LONG m_isMixingEngineThreadReady{(LONG) false};
 
     LONGLONG m_inputWritePosition{0LL};
     LONGLONG m_inputSyncPosition{0LL};
@@ -587,8 +650,6 @@ class StreamObject
     ISO_REQUEST_COMPLETION_TIME m_outputIsoRequestCompletionTime;
     ISO_REQUEST_COMPLETION_TIME m_feedbackIsoRequestCompletionTime;
 
-    ULONG m_dopMarkerToggle{0};
-
     ULONGLONG m_startPCUs{0ULL};
     ULONGLONG m_elapsedPCUs{0ULL};
     ULONGLONG m_wakeUpDiffPCUs{0ULL};
@@ -613,9 +674,12 @@ class StreamObject
     BUFFER_PROPERTY m_inputBuffers[UAC_MAX_IRP_NUMBER * UAC_MAX_CLASSIC_FRAMES_PER_IRP * 8]{};
     BUFFER_PROPERTY m_outputBuffers[UAC_MAX_IRP_NUMBER * UAC_MAX_CLASSIC_FRAMES_PER_IRP * 8]{};
 
+    LONG m_referenceCounter{0};
+
     const StreamStatuses c_ioStable;
     const StreamStatuses c_ioStreaming;
     const StreamStatuses c_ioSteady;
+    const ULONG          c_maxIrpNumber;
 };
 
 #endif
