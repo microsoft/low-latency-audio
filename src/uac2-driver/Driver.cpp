@@ -110,7 +110,8 @@ Return Value:
         }
     });
 
-    RETURN_NTSTATUS_IF_FAILED(CopyRegistrySettingsPath(registryPath));
+    status = CopyRegistrySettingsPath(registryPath);
+    RETURN_NTSTATUS_IF_FAILED(status);
 
     //
     // Register a cleanup callback so that we can call WPP_CLEANUP when
@@ -125,7 +126,8 @@ Return Value:
     //
     // Create a framework driver object to represent our driver.
     //
-    RETURN_NTSTATUS_IF_FAILED(WdfDriverCreate(driverObject, registryPath, &attributes, &config, &driver));
+    status = WdfDriverCreate(driverObject, registryPath, &attributes, &config, &driver);
+    RETURN_NTSTATUS_IF_FAILED(status);
 
     //
     // Initializing the ACX driver configuration struct which contains size and flags
@@ -137,7 +139,8 @@ Return Value:
     // The driver calls this DDI in its DriverEntry callback after creating the WDF driver
     // object. ACX uses this call to apply any post driver settings.
     //
-    RETURN_NTSTATUS_IF_FAILED(AcxDriverInitialize(driver, &acxConfig));
+    status = AcxDriverInitialize(driver, &acxConfig);
+    RETURN_NTSTATUS_IF_FAILED(status);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 
