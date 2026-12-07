@@ -829,17 +829,57 @@ NotifyDataFormatChange(
 
     PAGED_CODE();
 
+    auto deleteDataFormatsScope = wil::scope_exit([&]() {
+        if (desiredDataFormat != nullptr)
+        {
+            WdfObjectDelete(desiredDataFormat);
+            desiredDataFormat = nullptr;
+        }
+    });
+
     CODEC_PIN_CONTEXT * pinContext = GetCodecPinContext(Pin);
     ASSERT(pinContext != nullptr);
 
     status = SplitAcxDataFormatByDeviceChannels(Device, Circuit, pinContext->NumOfChannelsPerDevice, desiredDataFormat, OriginalDataFormat);
     RETURN_NTSTATUS_IF_FAILED(status);
 
-    ACXDATAFORMATLIST dataFormatList = AcxPinGetRawDataFormatList(Pin);
-    status = AcxDataFormatListAssignDefaultDataFormat(dataFormatList, desiredDataFormat);
-    RETURN_NTSTATUS_IF_FAILED(status);
+    // Start by getting the list of formats for the raw mode
+    ACXDATAFORMATLIST formatList;
+    formatList = AcxPinGetRawDataFormatList(Pin);
+    RETURN_NTSTATUS_IF_TRUE(formatList == nullptr, STATUS_INSUFFICIENT_RESOURCES);
 
-    status = AcxPinNotifyDataFormatChange(Pin);
+    // Find the format we were given in that list.
+    status = STATUS_NO_MATCH;
+
+    ACX_DATAFORMAT_LIST_ITERATOR formatListIter;
+    ACX_DATAFORMAT_LIST_ITERATOR_INIT(&formatListIter);
+    AcxDataFormatListBeginIteration(formatList, &formatListIter);
+
+    ACXDATAFORMAT listFormat;
+    while (NT_SUCCESS(AcxDataFormatListRetrieveNextFormat(formatList, &formatListIter, &listFormat)))
+    {
+        if (AcxDataFormatIsEqual(listFormat, desiredDataFormat))
+        {
+            // Assign the format as the default format.
+            // Note there is an existing ACX issue with default format assignment - assigning the default
+            // will only work if the format is already in the list (or is the first format added to the list).
+            status = AcxDataFormatListAssignDefaultDataFormat(formatList, listFormat);
+
+            break;
+        }
+    }
+    AcxDataFormatListEndIteration(formatList, &formatListIter);
+
+    if (status == STATUS_NO_MATCH)
+    {
+        // Not expected. The default format is only a hint, so do not fail the caller.
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_CIRCUIT, "%!FUNC! no matching format in the pin's raw format list");
+        status = STATUS_SUCCESS;
+    }
+    else if (NT_SUCCESS(status))
+    {
+        status = AcxPinNotifyDataFormatChange(Pin);
+    }
 
     return status;
 }
@@ -997,7 +1037,7 @@ NTSTATUS AddPropertyToCircuitInterface(
 
 PAGED_CODE_SEG
 WORD GetFormatTagFromAcxDataFormat(
-    _In_    ACXDATAFORMAT   DataFormat
+    _In_ ACXDATAFORMAT DataFormat
 )
 {
     PAGED_CODE();
@@ -1006,12 +1046,11 @@ WORD GetFormatTagFromAcxDataFormat(
 }
 
 PAGED_CODE_SEG
-NTSTATUS ConvertWaveFormatExToWaveFormatExtensible
-(
-    _In_    WDFDEVICE       Device,
-    _In_    ACXCIRCUIT      Circuit,
-    _In_    ACXDATAFORMAT   DataFormatEx,
-    _Out_   ACXDATAFORMAT& DataFormatExtensible
+NTSTATUS ConvertWaveFormatExToWaveFormatExtensible(
+    _In_ WDFDEVICE        Device,
+    _In_ ACXCIRCUIT       Circuit,
+    _In_ ACXDATAFORMAT    DataFormatEx,
+    _Out_ ACXDATAFORMAT & DataFormatExtensible
 )
 {
     PAGED_CODE();

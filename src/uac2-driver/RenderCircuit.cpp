@@ -862,9 +862,19 @@ Return Value:
     PCODEC_PIN_CONTEXT      pinContext;
     ACX_PIN_TYPE            pinType;
     CODEC_CIRCUIT_CONTEXT * circuitContext;
+    ACXDATAFORMAT           convertedDataFormat = nullptr;
 
-    auto streamEngineScope = wil::scope_exit([&renderStreamEngine]() {
-        delete renderStreamEngine;
+    auto circuitCreateStreamScope = wil::scope_exit([&]() {
+        if (convertedDataFormat != nullptr)
+        {
+            WdfObjectDelete(convertedDataFormat);
+            convertedDataFormat = nullptr;
+        }
+        if (renderStreamEngine != nullptr)
+        {
+            delete renderStreamEngine;
+            renderStreamEngine = nullptr;
+        }
     });
 
     PAGED_CODE();
@@ -878,13 +888,19 @@ Return Value:
     ACXDATAFORMAT selectedDataFormat = StreamFormat;
     if (GetFormatTagFromAcxDataFormat(StreamFormat) != WAVE_FORMAT_EXTENSIBLE)
     {
-        status = ConvertWaveFormatExToWaveFormatExtensible(Device, Circuit, StreamFormat, selectedDataFormat);
+        status = ConvertWaveFormatExToWaveFormatExtensible(Device, Circuit, StreamFormat, convertedDataFormat);
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_CIRCUIT, "ConvertWaveFormatExToWaveFormatExtensible %!STATUS!", status);
         if (!NT_SUCCESS(status))
         {
             return status;
         }
+        selectedDataFormat = convertedDataFormat;
     }
+    //
+    // From here on, use selectedDataFormat only. StreamFormat is cleared so that it is not used by mistake.
+    // This only clears the local copy of the parameter; StreamFormat is owned by ACX and must not be deleted by the driver.
+    //
+    StreamFormat = nullptr;
 
     ASSERT(Circuit != nullptr);
     circuitContext = GetCircuitContext(Circuit);
@@ -902,10 +918,23 @@ Return Value:
     if (circuitContext->AudioIsochronousEngine->HasAsioOwnership())
     {
         ACXDATAFORMAT dataFormat = nullptr;
+        ACXDATAFORMAT stereoDataFormat = nullptr;
+        auto          hasAsioOwnershipScope = wil::scope_exit([&]() {
+            if (stereoDataFormat != nullptr)
+            {
+                WdfObjectDelete(stereoDataFormat);
+                stereoDataFormat = nullptr;
+            }
+            if (dataFormat != nullptr)
+            {
+                WdfObjectDelete(dataFormat);
+                dataFormat = nullptr;
+            }
+        });
+
         status = circuitContext->AudioIsochronousEngine->GetCurrentDataFormat(false, dataFormat);
         RETURN_NTSTATUS_IF_FAILED(status);
 
-        ACXDATAFORMAT stereoDataFormat;
         RETURN_NTSTATUS_IF_FAILED(SplitAcxDataFormatByDeviceChannels(Device, Circuit, pinContext->NumOfChannelsPerDevice, stereoDataFormat, dataFormat));
 
         if (!AcxDataFormatIsEqual(stereoDataFormat, selectedDataFormat))
@@ -951,6 +980,11 @@ Return Value:
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, STREAMENGINE_CONTEXT);
     attributes.EvtDestroyCallback = EvtStreamDestroy;
     RETURN_NTSTATUS_IF_FAILED(AcxRtStreamCreate(Device, Circuit, &attributes, &StreamInit, &stream));
+
+    if (convertedDataFormat != nullptr)
+    {
+        RETURN_NTSTATUS_IF_FAILED(DuplicateAcxDataFormat(Device, stream, selectedDataFormat, convertedDataFormat));
+    }
 
     //
     // Create the virtual streaming engine which will control

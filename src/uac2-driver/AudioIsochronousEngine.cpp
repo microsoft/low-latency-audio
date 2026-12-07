@@ -3253,7 +3253,7 @@ AudioIsochronousEngine::StreamSetDataFormat(
         ULONG         desiredBytesPerSampleOut = m_audioStreamPropertySet.OutputProperty.BytesPerSample;
         ULONG         desiredValidBitsPerSampleOut = m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample;
 
-        auto deleteDataFormats = wil::scope_exit([&]() {
+        auto deleteDataFormatsScope = wil::scope_exit([&]() {
             ACXDATAFORMAT * dataFormats[] = {
                 &inputDataFormatBeforeChange,
                 &outputDataFormatBeforeChange,
@@ -3857,7 +3857,7 @@ NTSTATUS AudioIsochronousEngine::ChangeSampleRate(
     ACXDATAFORMAT inputDataFormatAfterChange = nullptr;
     ACXDATAFORMAT outputDataFormatAfterChange = nullptr;
 
-    auto deleteDataFormats = wil::scope_exit([&]() {
+    auto deleteDataFormatsScope = wil::scope_exit([&]() {
         ACXDATAFORMAT * dataFormats[] = {
             &inputDataFormatBeforeChange,
             &outputDataFormatBeforeChange,
@@ -3957,7 +3957,7 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
         ACXDATAFORMAT inputDataFormatAfterChange = nullptr;
         ACXDATAFORMAT outputDataFormatAfterChange = nullptr;
 
-        auto deleteDataFormats = wil::scope_exit([&]() {
+        auto deleteDataFormatsScope = wil::scope_exit([&]() {
             ACXDATAFORMAT * dataFormats[] = {
                 &inputDataFormatBeforeChange,
                 &outputDataFormatBeforeChange,
@@ -4269,7 +4269,7 @@ NTSTATUS AudioIsochronousEngine::ReleaseAsioOwnership(
             ACXDATAFORMAT inputDataFormatAfterChange = nullptr;
             ACXDATAFORMAT outputDataFormatAfterChange = nullptr;
 
-            auto deleteDataFormats = wil::scope_exit([&]() {
+            auto deleteDataFormatsScope = wil::scope_exit([&]() {
                 ACXDATAFORMAT * dataFormats[] = {
                     &inputDataFormatBeforeChange,
                     &outputDataFormatBeforeChange,
