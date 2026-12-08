@@ -60,9 +60,9 @@
     build is an Arm64X DLL with a different name, so that both x64 and Arm64 music apps load it.
   -->
   <?if $(var.Platform) ~= "ARM64" ?>
-    <?define AsioDriverName = "USB ASIO (ARM64X)" ?>
+    <?define AsioDriverName = "Microsoft USB ASIO (ARM64X)" ?>
   <?else?>
-    <?define AsioDriverName = "USB ASIO" ?>
+    <?define AsioDriverName = "Microsoft USB ASIO" ?>
   <?endif?>
 
   <?define AsioClsid = "{327468A4-1351-4930-BB6B-0FEB69BF5D70}" ?>
