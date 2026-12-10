@@ -394,7 +394,7 @@ CStreamEngine::Run()
 
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_CIRCUIT, "this = %p, m_streamFormat = %p", this, m_streamFormat);
 
-    status = m_audioIsochronousEngine->StreamRun(m_input, m_deviceIndex);
+    status = m_audioIsochronousEngine->StreamRun(m_input, m_deviceIndex, m_streamFormat);
     IF_FAILED_JUMP(status, exit);
 
     m_currentState = AcxStreamStateRun;
@@ -588,12 +588,28 @@ CRenderStreamEngine::PrepareHardware()
     status = m_audioIsochronousEngine->StreamPrepareHardware(false, m_deviceIndex, this);
     RETURN_NTSTATUS_IF_FAILED(status);
 
-    //
-	// Configure the stream data format here so the device is set up before Run().
-	//
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_CIRCUIT, "this = %p, m_streamFormat = %p", this, m_streamFormat);
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_CIRCUIT, " - %u, %llu, %u, %u, %u, %u, %u, %u, %u", AcxDataFormatGetChannelsCount(m_streamFormat), AcxDataFormatGetChannelMask(m_streamFormat), AcxDataFormatGetSampleSize(m_streamFormat), AcxDataFormatGetBitsPerSample(m_streamFormat), AcxDataFormatGetValidBitsPerSample(m_streamFormat), AcxDataFormatGetSamplesPerBlock(m_streamFormat), AcxDataFormatGetBlockAlign(m_streamFormat), AcxDataFormatGetSampleRate(m_streamFormat), AcxDataFormatGetAverageBytesPerSec(m_streamFormat));
 
+    //
+    // Apply the stream data format to the device here, not in Run().
+    //
+    // - When the user changes the Default Format in the Sound control panel
+    //   and presses Apply, only EvtAcxStreamPrepareHardware is called
+    //   (EvtAcxStreamRun is not). Applying the format here updates the device
+    //   at that point, and the other pins sharing the device are notified via
+    //   AcxPinNotifyDataFormatChange.
+    // - Some devices mute their output for several seconds after a sample
+    //   rate change. Deferring the change to Run() would mute the beginning
+    //   of playback.
+    //
+    // StreamSetDataFormat() does not reconfigure the shared device if the
+    // requested format already matches the current device format; it only
+    // updates the per-direction RT packet format. While ASIO owns the device,
+    // a different format is rejected with STATUS_NOT_SUPPORTED. StreamRun()
+    // verifies that the device format still matches this stream's format
+    // before starting.
+    //
     status = m_audioIsochronousEngine->StreamSetDataFormat(m_input, m_deviceIndex, m_streamFormat);
     RETURN_NTSTATUS_IF_FAILED(status);
 
@@ -778,11 +794,28 @@ CCaptureStreamEngine::PrepareHardware()
         RETURN_NTSTATUS_IF_FAILED(status);
     }
 
-    //
-	// Configure the stream data format here so the device is set up before Run().
-	//
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_CIRCUIT, "this = %p, m_streamFormat = %p", this, m_streamFormat);
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_CIRCUIT, " - %u, %llu, %u, %u, %u, %u, %u, %u, %u", AcxDataFormatGetChannelsCount(m_streamFormat), AcxDataFormatGetChannelMask(m_streamFormat), AcxDataFormatGetSampleSize(m_streamFormat), AcxDataFormatGetBitsPerSample(m_streamFormat), AcxDataFormatGetValidBitsPerSample(m_streamFormat), AcxDataFormatGetSamplesPerBlock(m_streamFormat), AcxDataFormatGetBlockAlign(m_streamFormat), AcxDataFormatGetSampleRate(m_streamFormat), AcxDataFormatGetAverageBytesPerSec(m_streamFormat));
+
+    //
+    // Apply the stream data format to the device here, not in Run().
+    //
+    // - When the user changes the Default Format in the Sound control panel
+    //   and presses Apply, only EvtAcxStreamPrepareHardware is called
+    //   (EvtAcxStreamRun is not). Applying the format here updates the device
+    //   at that point, and the other pins sharing the device are notified via
+    //   AcxPinNotifyDataFormatChange.
+    // - Some devices mute their output for several seconds after a sample
+    //   rate change. Deferring the change to Run() would mute the beginning
+    //   of playback.
+    //
+    // StreamSetDataFormat() does not reconfigure the shared device if the
+    // requested format already matches the current device format; it only
+    // updates the per-direction RT packet format. While ASIO owns the device,
+    // a different format is rejected with STATUS_NOT_SUPPORTED. StreamRun()
+    // verifies that the device format still matches this stream's format
+    // before starting.
+    //
     status = m_audioIsochronousEngine->StreamSetDataFormat(m_input, m_deviceIndex, m_streamFormat);
     RETURN_NTSTATUS_IF_FAILED(status);
 

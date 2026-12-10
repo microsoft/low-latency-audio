@@ -3219,6 +3219,110 @@ AudioIsochronousEngine::StreamReleaseHardware(
 PAGED_CODE_SEG
 _Use_decl_annotations_
 NTSTATUS
+AudioIsochronousEngine::IsCurrentDataFormatLocked(
+    bool          isInput,
+    ACXDATAFORMAT dataFormat,
+    bool &        isMatched,
+    ULONG &       formatType,
+    ULONG &       format,
+    ULONG &       desiredBytesPerSampleIn,
+    ULONG &       desiredValidBitsPerSampleIn,
+    ULONG &       desiredBytesPerSampleOut,
+    ULONG &       desiredValidBitsPerSampleOut
+)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    PAGED_CODE();
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
+
+    _IRQL_limited_to_(PASSIVE_LEVEL);
+
+    isMatched = false;
+    formatType = format = 0;
+    desiredBytesPerSampleIn = m_audioStreamPropertySet.InputProperty.BytesPerSample;
+    desiredValidBitsPerSampleIn = m_audioStreamPropertySet.InputProperty.ValidBitsPerSample;
+    desiredBytesPerSampleOut = m_audioStreamPropertySet.OutputProperty.BytesPerSample;
+    desiredValidBitsPerSampleOut = m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample;
+
+    status = ConvertAudioDataFormat(dataFormat, formatType, format);
+    RETURN_NTSTATUS_IF_FAILED(status);
+
+    if (isInput)
+    {
+        desiredBytesPerSampleIn = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
+        desiredValidBitsPerSampleIn = AcxDataFormatGetValidBitsPerSample(dataFormat);
+
+        status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+        RETURN_NTSTATUS_IF_FAILED(status);
+    }
+    else
+    {
+        desiredBytesPerSampleOut = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
+        desiredValidBitsPerSampleOut = AcxDataFormatGetValidBitsPerSample(dataFormat);
+
+        status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn);
+        RETURN_NTSTATUS_IF_FAILED(status);
+    }
+
+    if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface() && m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
+    {
+        if ((m_audioStreamPropertySet.AudioProperty.SampleRate == AcxDataFormatGetSampleRate(dataFormat)) &&
+            (m_audioStreamPropertySet.InputProperty.FormatType == formatType) &&
+            (m_audioStreamPropertySet.InputProperty.Format == format) &&
+            (m_audioStreamPropertySet.InputProperty.BytesPerSample == desiredBytesPerSampleIn) &&
+            (m_audioStreamPropertySet.InputProperty.ValidBitsPerSample == desiredValidBitsPerSampleIn) &&
+            (m_audioStreamPropertySet.OutputProperty.FormatType == formatType) &&
+            (m_audioStreamPropertySet.OutputProperty.Format == format) &&
+            (m_audioStreamPropertySet.OutputProperty.BytesPerSample == desiredBytesPerSampleOut) &&
+            (m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample == desiredValidBitsPerSampleOut))
+        {
+            isMatched = true;
+        }
+        else
+        {
+            isMatched = false;
+        }
+    }
+    else if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
+    {
+        if ((m_audioStreamPropertySet.AudioProperty.SampleRate == AcxDataFormatGetSampleRate(dataFormat)) &&
+            (m_audioStreamPropertySet.InputProperty.FormatType == formatType) &&
+            (m_audioStreamPropertySet.InputProperty.Format == format) &&
+            (m_audioStreamPropertySet.InputProperty.BytesPerSample == desiredBytesPerSampleIn) &&
+            (m_audioStreamPropertySet.InputProperty.ValidBitsPerSample == desiredValidBitsPerSampleIn))
+        {
+            isMatched = true;
+        }
+        else
+        {
+            isMatched = false;
+        }
+    }
+    else if (m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
+    {
+        if ((m_audioStreamPropertySet.AudioProperty.SampleRate == AcxDataFormatGetSampleRate(dataFormat)) &&
+            (m_audioStreamPropertySet.OutputProperty.FormatType == formatType) &&
+            (m_audioStreamPropertySet.OutputProperty.Format == format) &&
+            (m_audioStreamPropertySet.OutputProperty.BytesPerSample == desiredBytesPerSampleOut) &&
+            (m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample == desiredValidBitsPerSampleOut))
+        {
+            isMatched = true;
+        }
+        else
+        {
+            isMatched = false;
+        }
+    }
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
+
+    return status;
+}
+
+PAGED_CODE_SEG
+_Use_decl_annotations_
+NTSTATUS
 AudioIsochronousEngine::StreamSetDataFormat(
     bool          isInput,
     ULONG         deviceIndex,
@@ -3240,18 +3344,15 @@ AudioIsochronousEngine::StreamSetDataFormat(
 
         // TraceAcxDataFormat(TRACE_LEVEL_VERBOSE, dataFormat);
 
-        status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
-        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
-
         ACXDATAFORMAT inputDataFormatBeforeChange = nullptr;
         ACXDATAFORMAT outputDataFormatBeforeChange = nullptr;
         ACXDATAFORMAT inputDataFormatAfterChange = nullptr;
         ACXDATAFORMAT outputDataFormatAfterChange = nullptr;
         ULONG         formatType, format;
-        ULONG         desiredBytesPerSampleIn = m_audioStreamPropertySet.InputProperty.BytesPerSample;
-        ULONG         desiredValidBitsPerSampleIn = m_audioStreamPropertySet.InputProperty.ValidBitsPerSample;
-        ULONG         desiredBytesPerSampleOut = m_audioStreamPropertySet.OutputProperty.BytesPerSample;
-        ULONG         desiredValidBitsPerSampleOut = m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample;
+        ULONG         desiredBytesPerSampleIn;
+        ULONG         desiredValidBitsPerSampleIn;
+        ULONG         desiredBytesPerSampleOut;
+        ULONG         desiredValidBitsPerSampleOut;
 
         auto deleteDataFormatsScope = wil::scope_exit([&]() {
             ACXDATAFORMAT * dataFormats[] = {
@@ -3277,38 +3378,22 @@ AudioIsochronousEngine::StreamSetDataFormat(
         status = GetCurrentDataFormat(false, outputDataFormatBeforeChange);
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
-        status = ConvertAudioDataFormat(dataFormat, formatType, format);
+        bool isMatched = false;
+
+        status = IsCurrentDataFormatLocked(isInput, dataFormat, isMatched, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
-        if (isInput)
+        if (!isMatched && (m_asioOwner != nullptr))
         {
-            desiredBytesPerSampleIn = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
-            desiredValidBitsPerSampleIn = AcxDataFormatGetValidBitsPerSample(dataFormat);
-
-            status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
-            IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
+            status = STATUS_NOT_SUPPORTED;
         }
         else
         {
-            desiredBytesPerSampleOut = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
-            desiredValidBitsPerSampleOut = AcxDataFormatGetValidBitsPerSample(dataFormat);
-
-            status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn);
-            IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
+            status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
         }
-
-        if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface() && m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
-        {
-            IF_TRUE_JUMP((m_audioStreamPropertySet.AudioProperty.SampleRate == AcxDataFormatGetSampleRate(dataFormat)) && (m_audioStreamPropertySet.InputProperty.FormatType == formatType) && (m_audioStreamPropertySet.InputProperty.Format == format) && (m_audioStreamPropertySet.InputProperty.BytesPerSample == desiredBytesPerSampleIn) && (m_audioStreamPropertySet.InputProperty.ValidBitsPerSample == desiredValidBitsPerSampleIn) && (m_audioStreamPropertySet.OutputProperty.FormatType == formatType) && (m_audioStreamPropertySet.OutputProperty.Format == format) && (m_audioStreamPropertySet.OutputProperty.BytesPerSample == desiredBytesPerSampleOut) && (m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample == desiredValidBitsPerSampleOut), Exit_BeforeWaitLockRelease);
-        }
-        else if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
-        {
-            IF_TRUE_JUMP((m_audioStreamPropertySet.AudioProperty.SampleRate == AcxDataFormatGetSampleRate(dataFormat)) && (m_audioStreamPropertySet.InputProperty.FormatType == formatType) && (m_audioStreamPropertySet.InputProperty.Format == format) && (m_audioStreamPropertySet.InputProperty.BytesPerSample == desiredBytesPerSampleIn) && (m_audioStreamPropertySet.InputProperty.ValidBitsPerSample == desiredValidBitsPerSampleIn), Exit_BeforeWaitLockRelease);
-        }
-        else if (m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
-        {
-            IF_TRUE_JUMP((m_audioStreamPropertySet.AudioProperty.SampleRate == AcxDataFormatGetSampleRate(dataFormat)) && (m_audioStreamPropertySet.OutputProperty.FormatType == formatType) && (m_audioStreamPropertySet.OutputProperty.Format == format) && (m_audioStreamPropertySet.OutputProperty.BytesPerSample == desiredBytesPerSampleOut) && (m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample == desiredValidBitsPerSampleOut), Exit_BeforeWaitLockRelease);
-        }
+        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
+        IF_TRUE_JUMP(isMatched, Exit_BeforeWaitLockRelease);
 
         if (m_streamObject != nullptr)
         {
@@ -3437,8 +3522,9 @@ PAGED_CODE_SEG
 _Use_decl_annotations_
 NTSTATUS
 AudioIsochronousEngine::StreamRun(
-    bool  isInput,
-    ULONG deviceIndex
+    bool          isInput,
+    ULONG         deviceIndex,
+    ACXDATAFORMAT dataFormat
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -3448,6 +3534,17 @@ AudioIsochronousEngine::StreamRun(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
     AcquireStreamWaitLock();
+
+    ULONG formatType, format;
+    ULONG desiredBytesPerSampleIn;
+    ULONG desiredValidBitsPerSampleIn;
+    ULONG desiredBytesPerSampleOut;
+    ULONG desiredValidBitsPerSampleOut;
+    bool  isMatched = false;
+
+    status = IsCurrentDataFormatLocked(isInput, dataFormat, isMatched, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+    IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
+    IF_TRUE_ACTION_JUMP(!isMatched, status = STATUS_INVALID_DEVICE_STATE, Exit_BeforeWaitLockRelease);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
     if ((m_startCounterAsio == 0) && (m_startCounterWdmAudio == 0))
@@ -3472,6 +3569,7 @@ AudioIsochronousEngine::StreamRun(
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
     }
 
+Exit_BeforeWaitLockRelease:
     ReleaseStreamWaitLock();
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);

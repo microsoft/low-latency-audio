@@ -487,8 +487,9 @@ class AudioIsochronousEngine
     PAGED_CODE_SEG
     NTSTATUS
     StreamRun(
-        _In_ bool  isInput,
-        _In_ ULONG deviceIndex
+        _In_ bool          isInput,
+        _In_ ULONG         deviceIndex,
+        _In_ ACXDATAFORMAT dataFormat
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
@@ -837,6 +838,20 @@ class AudioIsochronousEngine
     );
 
   protected:
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    NTSTATUS IsCurrentDataFormatLocked(
+        _In_ bool          isInput,
+        _In_ ACXDATAFORMAT dataFormat,
+        _Out_ bool &       isMatched,
+        _Out_ ULONG &      formatType,
+        _Out_ ULONG &      format,
+        _Out_ ULONG &      desiredBytesPerSampleIn,
+        _Out_ ULONG &      desiredValidBitsPerSampleIn,
+        _Out_ ULONG &      desiredBytesPerSampleOut,
+        _Out_ ULONG &      desiredValidBitsPerSampleOut
+    );
+
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     void BuildChannelMap();
