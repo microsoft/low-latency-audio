@@ -52,7 +52,7 @@ The installer writes the same registry entries `USBAsio.dll` writes when it regi
 - `HKLM\SOFTWARE\Classes\CLSID\{327468A4-1351-4930-BB6B-0FEB69BF5D70}`, with `InprocServer32` pointing at `USBAsio.dll` and `ThreadingModel` set to `Apartment`
 - `HKLM\SOFTWARE\ASIO\<name>`, with `CLSID` and `Description`
 
-The name is `USB ASIO` on x64 and `USB ASIO (ARM64X)` on Arm64. The Arm64 installer carries the Arm64X build of the DLL, so both x64 and Arm64 music apps can load it. If the ASIO driver's name or class ID changes in `src\uac2-asio\USBAsio.cpp`, change [Branding.wxi](low-latency-audio-installer/Branding.wxi) to match.
+The name is `Microsoft USB ASIO` on x64 and `Microsoft USB ASIO (ARM64X)` on Arm64. The Arm64 installer carries the Arm64X build of the DLL, so both x64 and Arm64 music apps can load it. If the ASIO driver's name or class ID changes in `src\uac2-asio\USBAsio.cpp`, change [Branding.wxi](low-latency-audio-installer/Branding.wxi) to match.
 
 There is no 32-bit ASIO driver, so 32-bit music apps don't see it.
 

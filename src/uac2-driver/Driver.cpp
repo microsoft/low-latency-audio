@@ -37,8 +37,7 @@ Environment:
 //  Local function prototypes
 //
 EXTERN_C_START
-EVT_WDF_OBJECT_CONTEXT_CLEANUP USBAudioAcxDriverEvtDriverContextCleanup; // IRQL <= DISPATCH_LEVEL, Conditionally IRQL = PASSIVE_LEVEL
-EVT_WDF_DRIVER_UNLOAD          USBAudioAcxDriverEvtDriverUnload;         // PASSIVE_LEVEL
+EVT_WDF_DRIVER_UNLOAD USBAudioAcxDriverEvtDriverUnload; // PASSIVE_LEVEL
 EXTERN_C_END
 
 //
@@ -47,7 +46,6 @@ EXTERN_C_END
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
-#pragma alloc_text(PAGE, USBAudioAcxDriverEvtDriverContextCleanup)
 #pragma alloc_text(PAGE, USBAudioAcxDriverEvtDriverUnload)
 #endif
 
@@ -112,22 +110,24 @@ Return Value:
         }
     });
 
-    RETURN_NTSTATUS_IF_FAILED(CopyRegistrySettingsPath(registryPath));
+    status = CopyRegistrySettingsPath(registryPath);
+    RETURN_NTSTATUS_IF_FAILED(status);
 
     //
     // Register a cleanup callback so that we can call WPP_CLEANUP when
     // the framework driver object is deleted during driver unload.
     //
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.EvtCleanupCallback = USBAudioAcxDriverEvtDriverContextCleanup;
 
     WDF_DRIVER_CONFIG_INIT(&config, USBAudioAcxDriverEvtDeviceAdd);
     config.EvtDriverUnload = USBAudioAcxDriverEvtDriverUnload;
+	config.DriverPoolTag = DRIVER_POOL_TAG;
 
     //
     // Create a framework driver object to represent our driver.
     //
-    RETURN_NTSTATUS_IF_FAILED(WdfDriverCreate(driverObject, registryPath, &attributes, &config, &driver));
+    status = WdfDriverCreate(driverObject, registryPath, &attributes, &config, &driver);
+    RETURN_NTSTATUS_IF_FAILED(status);
 
     //
     // Initializing the ACX driver configuration struct which contains size and flags
@@ -139,42 +139,12 @@ Return Value:
     // The driver calls this DDI in its DriverEntry callback after creating the WDF driver
     // object. ACX uses this call to apply any post driver settings.
     //
-    RETURN_NTSTATUS_IF_FAILED(AcxDriverInitialize(driver, &acxConfig));
+    status = AcxDriverInitialize(driver, &acxConfig);
+    RETURN_NTSTATUS_IF_FAILED(status);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 
     return status;
-}
-
-PAGED_CODE_SEG
-VOID USBAudioAcxDriverEvtDriverContextCleanup(
-    _In_ WDFOBJECT driverObject
-)
-/*++
-Routine Description:
-
-    Free all the resources allocated in DriverEntry.
-
-Arguments:
-
-    driverObject - handle to a WDF Driver object.
-
-Return Value:
-
-    VOID.
-
---*/
-{
-    PAGED_CODE();
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry");
-
-    //
-    // Stop WPP Tracing
-    //
-    WPP_CLEANUP(WdfDriverWdmGetDriverObject((WDFDRIVER)driverObject));
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 }
 
 PAGED_CODE_SEG
@@ -191,8 +161,12 @@ VOID USBAudioAcxDriverEvtDriverUnload(
         return;
     }
 
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry");
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC!");
 
+    //
+    // Stop WPP tracing before unloading the driver.
+    // TraceEvents must not be called after WPP_CLEANUP.
+    //
     WPP_CLEANUP(WdfDriverWdmGetDriverObject(driver));
 
     if (g_RegistryPath.Buffer != nullptr)
@@ -200,8 +174,6 @@ VOID USBAudioAcxDriverEvtDriverUnload(
         ExFreePool(g_RegistryPath.Buffer);
         RtlZeroMemory(&g_RegistryPath, sizeof(g_RegistryPath));
     }
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 
     return;
 }

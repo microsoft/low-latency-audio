@@ -686,6 +686,13 @@ NTSTATUS GetRangeWithAllocate(
 
     status = GetRangeParameterBlockLayout2(deviceContext, interfaceNumber, entityID, controlSelector, channelNumber, length, parameterBlock);
 
+    if (!NT_SUCCESS(status))
+    {
+        WdfObjectDelete(memory);
+        memory = nullptr;
+        parameterBlock = nullptr;
+    }
+
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_CTRLREQUEST, "%!FUNC! %!STATUS!", status);
     return status;
 }
@@ -731,6 +738,13 @@ NTSTATUS GetRangeWithAllocate(
     RETURN_NTSTATUS_IF_FAILED(WdfMemoryCreate(&attributes, NonPagedPoolNx, DRIVER_TAG, length, &memory, (PVOID *)&parameterBlock));
 
     status = GetRangeParameterBlockLayout3(deviceContext, interfaceNumber, entityID, controlSelector, channelNumber, length, parameterBlock);
+
+    if (!NT_SUCCESS(status))
+    {
+        WdfObjectDelete(memory);
+        memory = nullptr;
+        parameterBlock = nullptr;
+    }
 
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_CTRLREQUEST, "%!FUNC! %!STATUS!", status);
     return status;
