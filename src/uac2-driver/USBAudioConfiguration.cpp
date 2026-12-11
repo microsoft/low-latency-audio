@@ -5962,9 +5962,17 @@ bool USBAudio2StreamInterface::HasFeedbackEndpoint()
                         UCHAR  interval = 0;
                         if (GetMaxPacketSize(index, maxPacketSize))
                         {
-                            if (maxPacketSize != 4)
+                            //
+                            // USB 2.0 (5.12.4.2) defines the explicit feedback value (Ff) as follows:
+                            //   - Full-Speed : 10.10 value, left-justified in 3 bytes (read as 10.14)
+                            //   - High-Speed : 12.13 value, aligned in 4 bytes (read as 16.16)
+                            // Some Full-Speed devices report wMaxPacketSize = 3, while others report 4
+                            // for compatibility. Accept either size. The fixed-point format is selected by
+                            // bus speed in StreamObject::UpdatePositionsFeedback(), not by packet size.
+                            //
+                            if ((maxPacketSize != 4) && (maxPacketSize != 3))
                             {
-                                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, "This driver cannot deal feedback packet length %u.", maxPacketSize);
+                                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, "This driver does not support a feedback packet length of %u.", maxPacketSize);
                                 return false;
                             }
                         }
