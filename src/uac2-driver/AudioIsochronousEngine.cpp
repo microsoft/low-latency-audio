@@ -4009,6 +4009,11 @@ NTSTATUS AudioIsochronousEngine::ChangeSampleRate(
         status = ActivateAudioInterface(desiredSampleRate, desiredFormatType, desiredFormat, m_audioStreamPropertySet.InputProperty.BytesPerSample, m_audioStreamPropertySet.InputProperty.ValidBitsPerSample, m_audioStreamPropertySet.OutputProperty.BytesPerSample, m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample);
         if (NT_SUCCESS(status))
         {
+            if ((m_asioOwner != nullptr) && (m_asioBufferObject != nullptr))
+            {
+                m_asioBufferObject->SetRecDeviceStatus(DeviceStatuses::SampleRateChanged);
+            }
+
             if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
             {
                 StartIsoStream();
