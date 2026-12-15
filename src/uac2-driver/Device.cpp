@@ -1716,8 +1716,8 @@ VOID EvtUSBAudioAcxDriverGetAudioProperty(
     NTSTATUS               status = STATUS_NOT_SUPPORTED;
     ACX_REQUEST_PARAMETERS params{};
     ULONG_PTR              outDataCb = 0;
-    // ACXSTREAM              stream = static_cast<ACXSTREAM>(object);
-    // ASSERT(stream != nullptr);
+    const ULONG            minValueSize = static_cast<ULONG>(sizeof(UAC_AUDIO_PROPERTY));
+    PUAC_AUDIO_PROPERTY    audioProperty = nullptr;
 
     CODEC_CIRCUIT_CONTEXT * circuitContext = GetCircuitContext((ACXCIRCUIT)object);
     ASSERT(circuitContext != nullptr);
@@ -1733,27 +1733,28 @@ VOID EvtUSBAudioAcxDriverGetAudioProperty(
     ASSERT(params.Parameters.Property.Control == nullptr);
     ASSERT(params.Parameters.Property.ControlCb == 0);
     ASSERT(params.Parameters.Property.Value != nullptr);
-    ASSERT(params.Parameters.Property.ValueCb == sizeof(UAC_AUDIO_PROPERTY));
+    ASSERT(params.Parameters.Property.ValueCb == minValueSize);
 
     IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
                          (params.Parameters.Property.ControlCb != 0) ||
                          (params.Parameters.Property.Value == nullptr) ||
-                         (params.Parameters.Property.ValueCb < sizeof(UAC_AUDIO_PROPERTY))),
+                         (params.Parameters.Property.ValueCb < minValueSize)),
                         ASSERT(FALSE);
                         outDataCb = 0; status = STATUS_INVALID_PARAMETER;,
                                                                          Exit);
 
-    ULONG               minValueSize = sizeof(UAC_AUDIO_PROPERTY);
-    PUAC_AUDIO_PROPERTY audioProperty = static_cast<PUAC_AUDIO_PROPERTY>(params.Parameters.Property.Value);
+    audioProperty = static_cast<PUAC_AUDIO_PROPERTY>(params.Parameters.Property.Value);
 
+    RtlZeroMemory(audioProperty, minValueSize);
     if (circuitContext->AudioIsochronousEngine != nullptr)
     {
         status = circuitContext->AudioIsochronousEngine->GetAudioProperty(*audioProperty);
+        if (NT_SUCCESS(status))
+        {
+            audioProperty->ProductName[UAC_MAX_PRODUCT_NAME_LENGTH - 1] = L'\0';
+            outDataCb = minValueSize;
+        }
     }
-
-    outDataCb = minValueSize;
-
-    status = STATUS_SUCCESS;
 Exit:
     WdfRequestCompleteWithInformation(request, status, outDataCb);
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
@@ -1799,7 +1800,10 @@ VOID EvtUSBAudioAcxDriverGetChannelInfo(
         PUAC_GET_CHANNEL_INFO_CONTEXT channelInfo = static_cast<PUAC_GET_CHANNEL_INFO_CONTEXT>(params.Parameters.Property.Value);
 
         status = circuitContext->AudioIsochronousEngine->GetChannelInfo(channelInfo, params.Parameters.Property.ValueCb, minValueSize);
-        outDataCb = minValueSize;
+        if (NT_SUCCESS(status) || (status == STATUS_BUFFER_OVERFLOW) || (status == STATUS_BUFFER_TOO_SMALL))
+        {
+            outDataCb = minValueSize;
+        }
     }
 Exit:
     WdfRequestCompleteWithInformation(request, status, outDataCb);
@@ -1846,7 +1850,10 @@ VOID EvtUSBAudioAcxDriverGetClockInfo(
         PUAC_GET_CLOCK_INFO_CONTEXT clockInfo = (PUAC_GET_CLOCK_INFO_CONTEXT)(params.Parameters.Property.Value);
 
         status = circuitContext->AudioIsochronousEngine->GetClockInfo(clockInfo, params.Parameters.Property.ValueCb, minValueSize);
-        outDataCb = minValueSize;
+        if (NT_SUCCESS(status) || (status == STATUS_BUFFER_OVERFLOW) || (status == STATUS_BUFFER_TOO_SMALL))
+        {
+            outDataCb = minValueSize;
+        }
     }
 Exit:
     WdfRequestCompleteWithInformation(request, status, outDataCb);

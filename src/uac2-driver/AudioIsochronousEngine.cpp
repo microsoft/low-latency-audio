@@ -623,8 +623,8 @@ void AudioIsochronousEngine::BuildChannelMap()
 {
     PAGED_CODE();
 
-    m_audioStreamPropertySet.AudioProperty.InputAsioChannels = m_audioStreamPropertySet.InputProperty.UsbChannels;
-    m_audioStreamPropertySet.AudioProperty.OutputAsioChannels = m_audioStreamPropertySet.OutputProperty.UsbChannels;
+    m_audioStreamPropertySet.AudioProperty.InputAsioChannels = min(m_audioStreamPropertySet.InputProperty.UsbChannels, UAC_MAX_ASIO_CHANNEL);
+    m_audioStreamPropertySet.AudioProperty.OutputAsioChannels = min(m_audioStreamPropertySet.OutputProperty.UsbChannels, UAC_MAX_ASIO_CHANNEL);
 
     for (ULONG asioInChannel = 0; asioInChannel < m_audioStreamPropertySet.AudioProperty.InputAsioChannels; asioInChannel++)
     {
@@ -3798,10 +3798,26 @@ AudioIsochronousEngine::GetChannelInfo(
 {
     NTSTATUS status = STATUS_SUCCESS;
 
+    static_assert((static_cast<ULONGLONG>(offsetof(UAC_GET_CHANNEL_INFO_CONTEXT, Channel)) + (static_cast<ULONGLONG>(sizeof(UAC_CHANNEL_INFO)) * (UAC_MAX_ASIO_CHANNEL * 2))) <= MAXULONG, "UAC_GET_CHANNEL_INFO_CONTEXT size overflows ULONG");
+
     PAGED_CODE();
 
-    ULONG numChannels = m_audioStreamPropertySet.AudioProperty.InputAsioChannels + m_audioStreamPropertySet.AudioProperty.OutputAsioChannels;
-    minValueSize = offsetof(UAC_GET_CHANNEL_INFO_CONTEXT, Channel) + (sizeof(UAC_CHANNEL_INFO) * numChannels);
+    const ULONG inputAsioChannels = m_audioStreamPropertySet.AudioProperty.InputAsioChannels;
+    const ULONG outputAsioChannels = m_audioStreamPropertySet.AudioProperty.OutputAsioChannels;
+
+    minValueSize = 0;
+
+    if ((inputAsioChannels > UAC_MAX_ASIO_CHANNEL) || (outputAsioChannels > UAC_MAX_ASIO_CHANNEL))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! invalid channel count. input %u, output %u, max %u", inputAsioChannels, outputAsioChannels, UAC_MAX_ASIO_CHANNEL);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    const ULONG numChannels = inputAsioChannels + outputAsioChannels;
+
+    ASSERT(numChannels <= (UAC_MAX_ASIO_CHANNEL * 2));
+
+    minValueSize = static_cast<ULONG>(offsetof(UAC_GET_CHANNEL_INFO_CONTEXT, Channel) + (sizeof(UAC_CHANNEL_INFO) * numChannels));
 
     if (contextSize == 0)
     {
@@ -3809,13 +3825,13 @@ AudioIsochronousEngine::GetChannelInfo(
     }
     else if (contextSize < minValueSize)
     {
-        minValueSize = 0;
         status = STATUS_BUFFER_TOO_SMALL;
     }
     else
     {
+        RtlZeroMemory(channelInfo, minValueSize);
         channelInfo->NumChannels = numChannels;
-        BOOL  input = m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface() ? TRUE : FALSE;
+        BOOL  input = ((inputAsioChannels != 0) && m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface()) ? TRUE : FALSE;
         ULONG asioCh = 0;
         for (ULONG i = 0; i < numChannels; ++i)
         {
@@ -3826,7 +3842,7 @@ AudioIsochronousEngine::GetChannelInfo(
             channelInfo->Channel[i].IsActive = 0;     // not used
             channelInfo->Channel[i].ChannelGroup = 0; // not used
             ++asioCh;
-            if (input && asioCh >= m_audioStreamPropertySet.AudioProperty.InputAsioChannels)
+            if (input && asioCh >= inputAsioChannels)
             {
                 input = FALSE;
                 asioCh = 0;
@@ -3850,7 +3866,7 @@ NTSTATUS AudioIsochronousEngine::GetClockInfo(
     PAGED_CODE();
 
     ULONG numClockSources = 1;
-    minValueSize = offsetof(UAC_GET_CLOCK_INFO_CONTEXT, ClockSource) + (sizeof(UAC_CLOCK_INFO) * numClockSources);
+    minValueSize = static_cast<ULONG>(offsetof(UAC_GET_CLOCK_INFO_CONTEXT, ClockSource) + (sizeof(UAC_CLOCK_INFO) * numClockSources));
 
     if (contextSize == 0)
     {
@@ -3858,11 +3874,11 @@ NTSTATUS AudioIsochronousEngine::GetClockInfo(
     }
     else if (contextSize < minValueSize)
     {
-        minValueSize = 0;
         status = STATUS_BUFFER_TOO_SMALL;
     }
     else
     {
+        RtlZeroMemory(clockInfo, minValueSize);
         clockInfo->NumClockSource = numClockSources;
         for (ULONG i = 0; i < numClockSources; ++i)
         {
@@ -3903,7 +3919,8 @@ NTSTATUS AudioIsochronousEngine::SetSampleFormat(
 
     PAGED_CODE();
 
-    if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(sampleFormat))) == 0)
+    if ((toULong(sampleFormat) >= toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_LAST_ENTRY)) ||
+        ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(sampleFormat))) == 0))
     {
         status = STATUS_INVALID_PARAMETER;
     }
@@ -3926,7 +3943,6 @@ NTSTATUS AudioIsochronousEngine::SetSampleFormat(
             status = ActivateAudioInterface(m_audioStreamPropertySet.AudioProperty.SampleRate, formatType, format, m_audioStreamPropertySet.InputProperty.BytesPerSample, m_audioStreamPropertySet.InputProperty.ValidBitsPerSample, m_audioStreamPropertySet.OutputProperty.BytesPerSample, m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample);
         }
         ReleaseStreamWaitLock();
-        status = STATUS_SUCCESS;
     }
     return status;
 }
