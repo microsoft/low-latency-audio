@@ -34,12 +34,13 @@ extern "C" void message_print_(const TCHAR * pTextForPrint, ...)
     va_start(args, pTextForPrint);
 
 #if defined(_CONSOLE)
-    vwprintf_s(pTextForPrint, args);
+    _vtprintf_s(pTextForPrint, args);
 #else
-    static TCHAR pMessage[MAX_DEBUG_MESSAGE_LENGTH];
+    TCHAR message[MAX_DEBUG_MESSAGE_LENGTH];
 
-    _vstprintf_s(pMessage, MAX_DEBUG_MESSAGE_LENGTH, pTextForPrint, args);
-    OutputDebugString(pMessage);
+    // _TRUNCATE: overly long messages are truncated instead of invoking the invalid parameter handler.
+    _vsntprintf_s(message, MAX_DEBUG_MESSAGE_LENGTH, _TRUNCATE, pTextForPrint, args);
+    OutputDebugString(message);
 #endif
 
     va_end(args);
@@ -47,22 +48,35 @@ extern "C" void message_print_(const TCHAR * pTextForPrint, ...)
 
 extern "C" void get_formatted_error_message_(TCHAR * buffer, ULONG length)
 {
-    TCHAR * message;
+    const DWORD lastError = GetLastError();
+    TCHAR *     message = nullptr;
 
-    FormatMessage(
+    if ((buffer == nullptr) || (length == 0))
+    {
+        return;
+    }
+    buffer[0] = _T('\0');
+
+    const DWORD characterCount = FormatMessage(
         FORMAT_MESSAGE_ALLOCATE_BUFFER |
             FORMAT_MESSAGE_FROM_SYSTEM |
             FORMAT_MESSAGE_IGNORE_INSERTS,
         nullptr,
-        GetLastError(),
+        lastError,
         MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
         (LPTSTR)&message,
         0,
         nullptr
     );
 
-    error_print_("obtained error message: %s\n", message);
-    _tcscpy_s(buffer, length, message);
+    if ((characterCount == 0) || (message == nullptr))
+    {
+        error_print_(_T("FormatMessage failed for error %u.\n"), lastError);
+        return;
+    }
+
+    error_print_(_T("obtained error message: %s\n"), message);
+    _tcsncpy_s(buffer, length, message, _TRUNCATE);
 
     LocalFree(message);
 }

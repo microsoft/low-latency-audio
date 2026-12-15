@@ -121,7 +121,7 @@ class CUSBAsio : public IASIO, public CUnknown
     );
     ASIOError getClockSources(
         _Out_writes_(*numSources) ASIOClockSource * clocks,
-        _Out_ long *                                numSources
+        _Inout_ long *                              numSources
     );
     ASIOError setClockSource(
         _In_ long index

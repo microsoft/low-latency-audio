@@ -445,16 +445,16 @@ _Use_decl_annotations_
 ASIOError CUSBAsio::getChannels(long * numInputChannels, long * numOutputChannels)
 {
     info_print_(_T("getChannels\n"));
+    if (numInputChannels == nullptr || numOutputChannels == nullptr)
+    {
+        return ASE_InvalidParameter;
+    }
     if (m_usbDeviceHandle == INVALID_HANDLE_VALUE || m_inputLatency == 0 || m_outputLatency == 0)
     {
         *numInputChannels = 0;
         *numOutputChannels = 0;
         // No error is returned even if the hardware is unusable. -> Error handling policy changed: ASE_NotPresent is returned.
         return ASE_NotPresent;
-    }
-    if (numInputChannels == nullptr || numOutputChannels == nullptr)
-    {
-        return ASE_InvalidParameter;
     }
     {
         auto lockDevice = m_deviceInfoCS.lock();
@@ -660,24 +660,26 @@ ASIOError CUSBAsio::getClockSources(ASIOClockSource * clocks, long * numSources)
 {
     verbose_print_(_T("getClockSources\n"));
 
-    if (clocks == nullptr)
+    if ((clocks == nullptr) || (numSources == nullptr))
     {
+        return ASE_InvalidParameter;
+    }
+
+    const long numOfAllocatedArrayMembers = *numSources;
+    if (numOfAllocatedArrayMembers <= 0)
+    {
+        *numSources = 0;
         return ASE_InvalidParameter;
     }
     *clocks = {};
 
-    if (numSources == nullptr)
-    {
-        return ASE_InvalidParameter;
-    }
-    *numSources = 0;
-
-    if (m_usbDeviceHandle == INVALID_HANDLE_VALUE || m_inputLatency == 0 || m_outputLatency == 0)
+    if ((m_usbDeviceHandle == INVALID_HANDLE_VALUE) || (m_inputLatency == 0) || (m_outputLatency == 0))
     {
         // No error is returned even if the hardware is unusable. -> Error handling policy changed: ASE_NotPresent is returned.
+        *numSources = 0;
         return ASE_NotPresent;
     }
-    if (*numSources < (long)m_audioProperty.ClockSources)
+    if (numOfAllocatedArrayMembers < (long)m_audioProperty.ClockSources)
     {
         info_print_(_T("too small buffers. *NumSources %d, m_audioProperty.ClockSources %d.\n"), *numSources, m_audioProperty.ClockSources);
         // return ASE_InvalidParameter;
@@ -688,14 +690,15 @@ ASIOError CUSBAsio::getClockSources(ASIOClockSource * clocks, long * numSources)
         auto lockDevice = m_deviceInfoCS.lock();
         if (m_clockInfo == nullptr)
         {
+            *numSources = 0;
             return ASE_HWMalfunction;
         }
         UAC_GET_CLOCK_INFO_CONTEXT * clockInfo = m_clockInfo;
 
         long numDeviceClocks = clockInfo->NumClockSource;
-        if (*numSources < (long)clockInfo->NumClockSource)
+        if (numOfAllocatedArrayMembers < (long)clockInfo->NumClockSource)
         {
-            numDeviceClocks = *numSources;
+            numDeviceClocks = numOfAllocatedArrayMembers;
         }
 
         for (long i = 0; i < numDeviceClocks; ++i)
@@ -713,7 +716,7 @@ ASIOError CUSBAsio::getClockSources(ASIOClockSource * clocks, long * numSources)
             //
             _snprintf_s(clocks[i].name, CLOCK_SOURCE_NAME_LENGTH, _TRUNCATE, "%S", clockInfo->ClockSource[i].Name);
         }
-        *numSources = clockInfo->NumClockSource;
+        *numSources = numDeviceClocks;
     }
     return ASE_OK;
 }
@@ -731,10 +734,8 @@ ASIOError CUSBAsio::setClockSource(long index)
     {
         auto lockClient = m_clientInfoCS.lock();
         auto lockDevice = m_deviceInfoCS.lock();
-        if (index < (long)m_audioProperty.ClockSources)
+        if ((index >= 0) && (index < (long)m_audioProperty.ClockSources))
         {
-            UAC_SET_CLOCK_SOURCE_CONTEXT context;
-            context.Index = index;
             if (SetClockSource(m_usbDeviceHandle, index))
             {
                 if (m_clockInfo != nullptr)
@@ -760,6 +761,11 @@ ASIOError CUSBAsio::getSamplePosition(ASIOSamples * samplePosition, ASIOTimeStam
 {
     // info_print_(_T("getSamplePosition\n"));
 
+    if (samplePosition == nullptr || timeStamp == nullptr)
+    {
+        return ASE_InvalidParameter;
+    }
+
     *samplePosition = {};
     *timeStamp = {};
 
@@ -767,10 +773,6 @@ ASIOError CUSBAsio::getSamplePosition(ASIOSamples * samplePosition, ASIOTimeStam
     {
         // No error is returned even if the hardware is unusable. -> Error handling policy changed: ASE_NotPresent is returned.
         return ASE_NotPresent;
-    }
-    if (samplePosition == nullptr || timeStamp == nullptr)
-    {
-        return ASE_InvalidParameter;
     }
     timeStamp->lo = m_theSystemTime.lo;
     timeStamp->hi = m_theSystemTime.hi;

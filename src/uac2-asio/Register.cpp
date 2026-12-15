@@ -55,7 +55,7 @@ static bool FindRegPath(
     if (regPath != nullptr)
     {
         HKEY    subKey = 0;
-        LSTATUS status = RegOpenKeyEx(key, regPath, 0, KEY_ALL_ACCESS, &subKey);
+        LSTATUS status = RegOpenKeyEx(key, regPath, 0, KEY_READ, &subKey);
         if (status == ERROR_SUCCESS)
         {
             RegCloseKey(subKey);
@@ -66,28 +66,25 @@ static bool FindRegPath(
     return find;
 }
 
-static bool GetRegString(HKEY mainKey, LPCTSTR regPath, LPCTSTR valueName, LPVOID data, DWORD dataSize)
+_Success_(return == true)
+static bool GetRegString(
+    _In_ HKEY                           mainKey,
+    _In_ LPCTSTR                        regPath,
+    _In_opt_ LPCTSTR                    valueName,
+    _Out_writes_bytes_(dataSize) LPVOID data,
+    _In_ DWORD                          dataSize
+)
 {
-    HKEY  key;
-    DWORD valueSize, valueType;
-    bool  result = false;
-
-    if (regPath)
+    if ((regPath == nullptr) || (data == nullptr) || (dataSize < sizeof(TCHAR)))
     {
-        if (RegOpenKeyEx(mainKey, regPath, 0, KEY_ALL_ACCESS, &key) == ERROR_SUCCESS)
-        {
-            if (RegQueryValueEx(key, valueName, 0, &valueType, 0, &valueSize) == ERROR_SUCCESS)
-            {
-                if (valueSize <= dataSize)
-                {
-                    RegQueryValueEx(key, valueName, 0, &valueType, (LPBYTE)data, &valueSize);
-                    result = true;
-                }
-            }
-            RegCloseKey(key);
-        }
+        return false;
     }
-    return result;
+
+    // RRF_RT_REG_SZ: accept only string values; the returned string is always NUL-terminated.
+    DWORD   size = dataSize;
+    LSTATUS status = RegGetValue(mainKey, regPath, valueName, RRF_RT_REG_SZ, nullptr, data, &size);
+
+    return (status == ERROR_SUCCESS);
 }
 
 static HRESULT CreateRegistryKeyAndSetValue(
@@ -221,12 +218,12 @@ HRESULT RegisterAsioDriver(
     // If class registry already exists and another dll is registered, reuse it.
     if (FindRegPath(HKEY_CLASSES_ROOT, classRegistryPath))
     {
-        if (GetRegString(HKEY_CLASSES_ROOT, InprocServer32RegistryPath, 0, (LPVOID)dllPath, _MAX_PATH))
+        if (GetRegString(HKEY_CLASSES_ROOT, InprocServer32RegistryPath, nullptr, (LPVOID)dllPath, sizeof(dllPath)))
         {
             CharLower((LPTSTR)dllPath);
             if (_tcscmp(dllPath, moduleName))
             {
-                RegDeleteTree(HKEY_LOCAL_MACHINE, classRegistryPath);
+                RegDeleteTree(HKEY_CLASSES_ROOT, classRegistryPath);
                 // ASSERT(SUCCEEDED(result));
                 newregentry = true;
             }
