@@ -258,7 +258,7 @@ AudioIsochronousEngine::Initialize()
     ULONG desiredFormat = NS_USBAudio0200::PCM;
     for (ULONG sampleFormat = 0; sampleFormat < toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_LAST_ENTRY); sampleFormat++)
     {
-        if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << sampleFormat)))
+        if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << sampleFormat)))
         {
             RETURN_NTSTATUS_IF_FAILED(USBAudioDataFormat::ConvertFormatToSampleFormat((UACSampleFormat)sampleFormat, desiredFormatType, desiredFormat));
             break;
@@ -3920,7 +3920,7 @@ NTSTATUS AudioIsochronousEngine::SetSampleFormat(
     PAGED_CODE();
 
     if ((toULong(sampleFormat) >= toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_LAST_ENTRY)) ||
-        ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(sampleFormat))) == 0))
+        ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(sampleFormat))) == 0))
     {
         status = STATUS_INVALID_PARAMETER;
     }
@@ -4110,13 +4110,13 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
             IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
         }
 
-        if (m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT)))
+        if (m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT)))
         {
             m_audioStreamPropertySet.SampleFormatBackup = m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat;
             desiredFormatType = NS_USBAudio0200::FORMAT_TYPE_I;
             desiredFormat = NS_USBAudio0200::IEEE_FLOAT;
         }
-        else if (m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_PCM)))
+        else if (m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_PCM)))
         {
             m_audioStreamPropertySet.SampleFormatBackup = m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat;
             desiredFormatType = NS_USBAudio0200::FORMAT_TYPE_I;
@@ -4375,7 +4375,7 @@ NTSTATUS AudioIsochronousEngine::ReleaseAsioOwnership(
         //
         // Ownership is released before restoring the audio interface state. Subsequent restoration failures do not transfer ownership back to the previous file object.
         //
-        if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT))) && (m_audioStreamPropertySet.SampleFormatBackup != m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat))
+        if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT))) && (m_audioStreamPropertySet.SampleFormatBackup != m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat))
         {
             ULONG         desiredFormatType = NS_USBAudio0200::FORMAT_TYPE_I;
             ULONG         desiredFormat = NS_USBAudio0200::PCM;

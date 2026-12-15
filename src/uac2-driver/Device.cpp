@@ -1735,7 +1735,9 @@ VOID EvtUSBAudioAcxDriverGetAudioProperty(
     ASSERT(params.Parameters.Property.Value != nullptr);
     ASSERT(params.Parameters.Property.ValueCb == minValueSize);
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbGet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
                          (params.Parameters.Property.ControlCb != 0) ||
                          (params.Parameters.Property.Value == nullptr) ||
                          (params.Parameters.Property.ValueCb < minValueSize)),
@@ -1787,7 +1789,9 @@ VOID EvtUSBAudioAcxDriverGetChannelInfo(
     ASSERT(params.Parameters.Property.Control == nullptr);
     ASSERT(params.Parameters.Property.ControlCb == 0);
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbGet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
                          (params.Parameters.Property.ControlCb != 0) ||
                          ((params.Parameters.Property.ValueCb != 0) && (params.Parameters.Property.Value == nullptr))),
                         ASSERT(FALSE);
@@ -1837,7 +1841,9 @@ VOID EvtUSBAudioAcxDriverGetClockInfo(
     ASSERT(params.Parameters.Property.Control == nullptr);
     ASSERT(params.Parameters.Property.ControlCb == 0);
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbGet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
                          (params.Parameters.Property.ControlCb != 0) ||
                          ((params.Parameters.Property.ValueCb != 0) && (params.Parameters.Property.Value == nullptr))),
                         ASSERT(FALSE);
@@ -1890,10 +1896,12 @@ VOID EvtUSBAudioAcxDriverSetClockSource(
     ASSERT(params.Parameters.Property.Value != nullptr);
     ASSERT(params.Parameters.Property.ValueCb >= sizeof(UAC_SET_CLOCK_SOURCE_CONTEXT));
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
-                         (params.Parameters.Property.ControlCb != 0 ||
-                          (params.Parameters.Property.Value == nullptr) ||
-                          (params.Parameters.Property.ValueCb < sizeof(UAC_SET_CLOCK_SOURCE_CONTEXT)))),
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
+                         (params.Parameters.Property.ControlCb != 0) ||
+                         (params.Parameters.Property.Value == nullptr) ||
+                         (params.Parameters.Property.ValueCb < sizeof(UAC_SET_CLOCK_SOURCE_CONTEXT))),
                         ASSERT(FALSE);
                         outDataCb = 0; status = STATUS_INVALID_PARAMETER;,
                                                                          Exit);
@@ -1941,19 +1949,28 @@ VOID EvtUSBAudioAcxDriverSetSampleFormat(
     ASSERT(params.Parameters.Property.Value != nullptr);
     ASSERT(params.Parameters.Property.ValueCb >= sizeof(ULONG));
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
-                         (params.Parameters.Property.ControlCb != 0 ||
-                          (params.Parameters.Property.Value == nullptr) ||
-                          (params.Parameters.Property.ValueCb < sizeof(ULONG)))),
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
+                         (params.Parameters.Property.ControlCb != 0) ||
+                         (params.Parameters.Property.Value == nullptr) ||
+                         (params.Parameters.Property.ValueCb < sizeof(ULONG))),
                         ASSERT(FALSE);
                         outDataCb = 0; status = STATUS_INVALID_PARAMETER;,
                                                                          Exit);
 
     if (circuitContext->AudioIsochronousEngine != nullptr)
     {
-        UACSampleFormat sampleFormat = (UACSampleFormat)(*(PULONG)params.Parameters.Property.Value);
+        const ULONG sampleFormatValue = *static_cast<PULONG>(params.Parameters.Property.Value);
 
-        status = circuitContext->AudioIsochronousEngine->SetSampleFormat(sampleFormat);
+        IF_TRUE_ACTION_JUMP(
+            (sampleFormatValue >= toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_LAST_ENTRY)),
+            status = STATUS_INVALID_PARAMETER;
+            ,
+            Exit
+        );
+
+        status = circuitContext->AudioIsochronousEngine->SetSampleFormat(static_cast<UACSampleFormat>(sampleFormatValue));
     }
 
 Exit:
@@ -1990,17 +2007,26 @@ VOID EvtUSBAudioAcxDriverChangeSampleRate(
     ASSERT(params.Parameters.Property.Value != nullptr);
     ASSERT(params.Parameters.Property.ValueCb >= sizeof(ULONG));
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
-                         (params.Parameters.Property.ControlCb != 0 ||
-                          (params.Parameters.Property.Value == nullptr) ||
-                          (params.Parameters.Property.ValueCb < sizeof(ULONG)))),
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
+                         (params.Parameters.Property.ControlCb != 0) ||
+                         (params.Parameters.Property.Value == nullptr) ||
+                         (params.Parameters.Property.ValueCb < sizeof(ULONG))),
                         ASSERT(FALSE);
                         outDataCb = 0; status = STATUS_INVALID_PARAMETER;,
                                                                          Exit);
 
     if (circuitContext->AudioIsochronousEngine != nullptr)
     {
-        ULONG desiredSampleRate = *((ULONG *)params.Parameters.Property.Value);
+        const ULONG desiredSampleRate = *(static_cast<ULONG *>(params.Parameters.Property.Value));
+
+        IF_TRUE_ACTION_JUMP(
+            ((circuitContext->AudioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SupportedSampleRate & GetSampleRateMask(desiredSampleRate)) == 0),
+            status = STATUS_INVALID_PARAMETER;
+            ,
+            Exit
+        );
 
         status = circuitContext->AudioIsochronousEngine->ChangeSampleRate(desiredSampleRate);
     }
@@ -2051,7 +2077,9 @@ Return Value:
     ASSERT(params.Parameters.Property.Value == nullptr);
     ASSERT(params.Parameters.Property.ValueCb == 0);
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
                          (params.Parameters.Property.ControlCb != 0) ||
                          (params.Parameters.Property.Value != nullptr) ||
                          (params.Parameters.Property.ValueCb != 0)),
@@ -2094,11 +2122,13 @@ VOID EvtUSBAudioAcxDriverStartAsioStream(
     ASSERT(params.Type == AcxRequestTypeProperty);
     ASSERT(params.Parameters.Property.Verb == AcxPropertyVerbSet);
     ASSERT(params.Parameters.Property.Control == nullptr);
-    ASSERT(params.Parameters.Property.ControlCb = 0);
+    ASSERT(params.Parameters.Property.ControlCb == 0);
     ASSERT(params.Parameters.Property.Value == nullptr);
     ASSERT(params.Parameters.Property.ValueCb == 0);
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
                          (params.Parameters.Property.ControlCb != 0) ||
                          (params.Parameters.Property.Value != nullptr) ||
                          (params.Parameters.Property.ValueCb != 0)),
@@ -2144,7 +2174,9 @@ VOID EvtUSBAudioAcxDriverStopAsioStream(
     ASSERT(params.Parameters.Property.Value == nullptr);
     ASSERT(params.Parameters.Property.ValueCb == 0);
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
                          (params.Parameters.Property.ControlCb != 0) ||
                          (params.Parameters.Property.Value != nullptr) ||
                          (params.Parameters.Property.ValueCb != 0)),
@@ -2191,7 +2223,9 @@ VOID EvtUSBAudioAcxDriverSetAsioBuffer(
     ASSERT(params.Parameters.Property.Value != nullptr);
     ASSERT(params.Parameters.Property.ValueCb >= sizeof(UAC_ASIO_REC_BUFFER_HEADER));
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control == nullptr) ||
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
+                         (params.Parameters.Property.Control == nullptr) ||
                          (params.Parameters.Property.ControlCb < sizeof(UAC_ASIO_PLAY_BUFFER_HEADER)) ||
                          (params.Parameters.Property.Value == nullptr) ||
                          (params.Parameters.Property.ValueCb < sizeof(UAC_ASIO_REC_BUFFER_HEADER))),
@@ -2268,7 +2302,9 @@ VOID EvtUSBAudioAcxDriverUnsetAsioBuffer(
     ASSERT(params.Parameters.Property.Value == nullptr);
     ASSERT(params.Parameters.Property.ValueCb == 0);
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
                          (params.Parameters.Property.ControlCb != 0) ||
                          (params.Parameters.Property.Value != nullptr) ||
                          (params.Parameters.Property.ValueCb != 0)),
@@ -2327,7 +2363,9 @@ Return Value:
     ASSERT(params.Parameters.Property.Value == nullptr);
     ASSERT(params.Parameters.Property.ValueCb == 0);
 
-    IF_TRUE_ACTION_JUMP(((params.Parameters.Property.Control != nullptr) ||
+    IF_TRUE_ACTION_JUMP(((circuitContext == nullptr) ||
+                         (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
+                         (params.Parameters.Property.Control != nullptr) ||
                          (params.Parameters.Property.ControlCb != 0) ||
                          (params.Parameters.Property.Value != nullptr) ||
                          (params.Parameters.Property.ValueCb != 0)),
@@ -2376,10 +2414,12 @@ VOID EvtUSBAudioAcxDriverGetBufferPeriod(
 
     IF_TRUE_ACTION_JUMP(
         (
+            (params.Parameters.Property.Verb != AcxPropertyVerbGet) ||
+            (circuitContext == nullptr) ||
             (params.Parameters.Property.Control != nullptr) ||
             (params.Parameters.Property.ControlCb != 0) ||
             (params.Parameters.Property.Value == nullptr) ||
-            (params.Parameters.Property.ValueCb < sizeof(ULONG))
+            (params.Parameters.Property.ValueCb != sizeof(ULONG))
         ),
         ASSERT(FALSE);
         outDataCb = 0;
@@ -2436,10 +2476,12 @@ VOID EvtUSBAudioAcxDriverSetBufferPeriod(
 
     IF_TRUE_ACTION_JUMP(
         (
+            (circuitContext == nullptr) ||
+            (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
             (params.Parameters.Property.Control != nullptr) ||
             (params.Parameters.Property.ControlCb != 0) ||
             (params.Parameters.Property.Value == nullptr) ||
-            (params.Parameters.Property.ValueCb < sizeof(ULONG))
+            (params.Parameters.Property.ValueCb != sizeof(ULONG))
         ),
         ASSERT(FALSE);
         outDataCb = 0;
@@ -2449,11 +2491,18 @@ VOID EvtUSBAudioAcxDriverSetBufferPeriod(
 
     if (circuitContext->AudioIsochronousEngine != nullptr)
     {
-        ULONG * bufferPeriod = static_cast<ULONG *>(params.Parameters.Property.Value);
+        const ULONG bufferPeriod = *static_cast<ULONG *>(params.Parameters.Property.Value);
 
-        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "BufferPeriod = %u", *bufferPeriod);
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "BufferPeriod = %u", bufferPeriod);
 
-        status = circuitContext->AudioIsochronousEngine->SetBufferPeriod(*bufferPeriod);
+        IF_TRUE_ACTION_JUMP(
+            ((bufferPeriod < UAC_MIN_ASIO_PERIOD_SAMPLES) || (bufferPeriod > UAC_MAX_ASIO_PERIOD_SAMPLES)),
+            status = STATUS_INVALID_PARAMETER;
+            ,
+            Exit
+        );
+
+        status = circuitContext->AudioIsochronousEngine->SetBufferPeriod(bufferPeriod);
     }
 
 Exit:
@@ -2493,10 +2542,12 @@ VOID EvtUSBAudioAcxDriverGetInputLatency(
 
     IF_TRUE_ACTION_JUMP(
         (
+            (circuitContext == nullptr) ||
+            (params.Parameters.Property.Verb != AcxPropertyVerbGet) ||
             (params.Parameters.Property.Control != nullptr) ||
             (params.Parameters.Property.ControlCb != 0) ||
             (params.Parameters.Property.Value == nullptr) ||
-            (params.Parameters.Property.ValueCb < sizeof(LONG))
+            (params.Parameters.Property.ValueCb != sizeof(LONG))
         ),
         ASSERT(FALSE);
         outDataCb = 0;
@@ -2554,10 +2605,12 @@ VOID EvtUSBAudioAcxDriverGetOutputLatency(
 
     IF_TRUE_ACTION_JUMP(
         (
+            (circuitContext == nullptr) ||
+            (params.Parameters.Property.Verb != AcxPropertyVerbGet) ||
             (params.Parameters.Property.Control != nullptr) ||
             (params.Parameters.Property.ControlCb != 0) ||
             (params.Parameters.Property.Value == nullptr) ||
-            (params.Parameters.Property.ValueCb < sizeof(LONG))
+            (params.Parameters.Property.ValueCb != sizeof(LONG))
         ),
         ASSERT(FALSE);
         outDataCb = 0;
@@ -2614,6 +2667,8 @@ VOID EvtUSBAudioAcxDriverSetAsioDevice(
 
     IF_TRUE_ACTION_JUMP(
         (
+            (circuitContext == nullptr) ||
+            (params.Parameters.Property.Verb != AcxPropertyVerbSet) ||
             (params.Parameters.Property.Control != nullptr) ||
             (params.Parameters.Property.ControlCb != 0) ||
             (params.Parameters.Property.Value == nullptr) ||
@@ -2709,6 +2764,8 @@ VOID EvtUSBAudioAcxDriverGetAsioDevice(
 
     IF_TRUE_ACTION_JUMP(
         (
+            (circuitContext == nullptr) ||
+            (params.Parameters.Property.Verb != AcxPropertyVerbGet) ||
             (params.Parameters.Property.Control != nullptr) ||
             (params.Parameters.Property.ControlCb != 0) ||
             (params.Parameters.Property.Value == nullptr) ||

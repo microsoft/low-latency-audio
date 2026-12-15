@@ -531,8 +531,8 @@ ULONG USBAudioDataFormat::GetSampleFormatsTypeI()
 {
     PAGED_CODE();
 
-    return (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_PCM)) |
-           (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT));
+    return (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_PCM)) |
+           (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT));
 }
 
 PAGED_CODE_SEG
@@ -541,12 +541,12 @@ ULONG USBAudioDataFormat::GetSampleFormatsTypeIII()
 {
     PAGED_CODE();
 
-    return (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_AC_3)) |
-           (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_MPEG_2_AAC_ADTS)) |
-           (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_DTS_I)) |
-           (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_DTS_II)) |
-           (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_DTS_III)) |
-           (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_TYPE_III_WMA));
+    return (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_AC_3)) |
+           (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_MPEG_2_AAC_ADTS)) |
+           (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_DTS_I)) |
+           (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_DTS_II)) |
+           (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_DTS_III)) |
+           (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_TYPE_III_WMA));
 }
 
 PAGED_CODE_SEG
@@ -989,7 +989,7 @@ USBAudioDataFormatManager::GetSupportedSampleFormats()
 
         UACSampleFormat sampleFormat = USBAudioDataFormat::ConvertFormatToSampleFormat(usbAudioDataFormat->GetFormatType(), usbAudioDataFormat->GetFormat());
 
-        supportedSampleFormats |= (1 << toULong(sampleFormat));
+        supportedSampleFormats |= (1UL << toULong(sampleFormat));
 
         usbAudioDataFormat = usbAudioDataFormat->GetNext();
     }

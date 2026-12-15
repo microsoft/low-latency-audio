@@ -2801,7 +2801,7 @@ NTSTATUS USBAudio2ControlInterface::GetCurrentSupportedSampleFrequency(
                     // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " <PID %04x>", deviceContext->AudioProperty.ProductId);
                     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - supporting %u Hz", c_SampleRateList[sampleRateListIndex]);
 
-                    supportedSampleRate |= 1 << sampleRateListIndex;
+                    supportedSampleRate |= 1UL << sampleRateListIndex;
                 }
             }
         }
@@ -3568,10 +3568,10 @@ void USBAudio2ControlInterface::RecordClockEntity(
 {
     PAGED_CODE();
 
-    if ((m_clockEntityBitmap[bCSourceID / 32] & (1 << (bCSourceID % 32))) == 0)
+    if ((m_clockEntityBitmap[bCSourceID / 32] & (1UL << (bCSourceID % 32))) == 0)
     {
         m_clockEntityCount++;
-        m_clockEntityBitmap[bCSourceID / 32] |= (1 << (bCSourceID % 32));
+        m_clockEntityBitmap[bCSourceID / 32] |= (1UL << (bCSourceID % 32));
     }
 }
 
@@ -3582,7 +3582,7 @@ void USBAudio2ControlInterface::InterlockedSetEntityBit(
     UCHAR entityId
 )
 {
-    InterlockedOr((volatile LONG *)&(bitmap[entityId / 32]), (1 << (entityId % 32)));
+    InterlockedOr((volatile LONG *)&(bitmap[entityId / 32]), (1UL << (entityId % 32)));
 }
 
 _Use_decl_annotations_
@@ -3592,7 +3592,7 @@ bool USBAudio2ControlInterface::InterlockedTestAndClearEntityBit(
     UCHAR entityId
 )
 {
-    return (InterlockedAnd((volatile LONG *)&(bitmap[entityId / 32]), ~(1 << (entityId % 32))) & (1 << (entityId % 32))) ? true : false;
+    return (InterlockedAnd((volatile LONG *)&(bitmap[entityId / 32]), ~(1UL << (entityId % 32))) & (1UL << (entityId % 32))) ? true : false;
 }
 
 _Use_decl_annotations_
@@ -3602,7 +3602,7 @@ bool USBAudio2ControlInterface::InterlockedTestEntityBit(
     UCHAR entityId
 )
 {
-    return (InterlockedCompareExchange((volatile LONG *)&(bitmap[entityId / 32]), 0, 0) & (1 << (entityId % 32))) ? true : false;
+    return (InterlockedCompareExchange((volatile LONG *)&(bitmap[entityId / 32]), 0, 0) & (1UL << (entityId % 32))) ? true : false;
 }
 
 PAGED_CODE_SEG
@@ -5468,11 +5468,14 @@ bool USBAudio2StreamInterface::IsValidAlternateSetting(
 {
     PAGED_CODE();
 
-    // UCHAR controlSize = validAlternateSettingMap & 0xff;
+    validAlternateSettingMap >>= 8; // 32 - 8 bits remain after the shift
 
-    validAlternateSettingMap >>= 8;
+    if (alternateSetting >= (32 - 8))
+    {
+        return false;
+    }
 
-    return (validAlternateSettingMap & (1 << alternateSetting)) ? true : false;
+    return (validAlternateSettingMap & (1UL << alternateSetting)) ? true : false;
 }
 
 _Use_decl_annotations_
@@ -7363,7 +7366,7 @@ Return Value:
             {
                 TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - Not supported %u Hz", c_SampleRateList[sampleRateListIndex]);
 
-                audioStreamPropertySet.AudioProperty.SupportedSampleRate &= ~(1 << sampleRateListIndex);
+                audioStreamPropertySet.AudioProperty.SupportedSampleRate &= ~(1UL << sampleRateListIndex);
             }
         }
     }
