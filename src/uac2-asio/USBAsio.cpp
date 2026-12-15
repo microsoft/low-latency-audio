@@ -30,6 +30,7 @@ Environment:
 #include <ksmedia.h>
 #include <timeapi.h>
 #include <math.h>
+#include <intsafe.h>
 #include <process.h>
 #include "ChannelName.h"
 #include "USBAsio.h"
@@ -874,7 +875,7 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, long numChannels
         info_print_(_T("createBuffers : device not ready.\n"));
         return ASE_NotPresent;
     }
-    if (bufferInfos == nullptr || callbacks == nullptr)
+    if ((bufferInfos == nullptr) || (callbacks == nullptr) || (numChannels <= 0))
     {
         return ASE_InvalidParameter;
     }
@@ -953,15 +954,15 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, long numChannels
                         error = ASE_InvalidMode;
                         return error;
                     }
-                    m_inMap[m_activeInputs] = info->channelNum;
-                    ++m_activeInputs;
-                    recChannelsMap |= 1ULL << info->channelNum;
-                    if (m_activeInputs > m_inAvailableChannels)
+                    if (((recChannelsMap & (1ULL << info->channelNum)) != 0) || (m_activeInputs >= m_inAvailableChannels))
                     {
-                        info_print_(_T("createBuffers : over channel.\n"));
+                        info_print_(_T("createBuffers : duplicate or over channel.\n"));
                         error = ASE_InvalidMode;
                         return error;
                     }
+                    m_inMap[m_activeInputs] = info->channelNum;
+                    ++m_activeInputs;
+                    recChannelsMap |= 1ULL << info->channelNum;
                 }
                 else
                 {
@@ -977,15 +978,15 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, long numChannels
                         error = ASE_InvalidMode;
                         return error;
                     }
-                    m_outMap[m_activeOutputs] = info->channelNum;
-                    ++m_activeOutputs;
-                    playChannelsMap |= 1ULL << info->channelNum;
-                    if (m_activeOutputs > m_outAvailableChannels)
+                    if (((playChannelsMap & (1ULL << info->channelNum)) != 0) || (m_activeOutputs >= m_outAvailableChannels))
                     {
-                        info_print_(_T("createBuffers : over channel.\n"));
+                        info_print_(_T("createBuffers : duplicate or over channel.\n"));
                         error = ASE_InvalidMode;
                         return error;
                     }
+                    m_outMap[m_activeOutputs] = info->channelNum;
+                    ++m_activeOutputs;
+                    playChannelsMap |= 1ULL << info->channelNum;
                 }
             }
 
@@ -1025,13 +1026,32 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, long numChannels
                 bytesPerSample = 2;
                 break;
             }
-            ULONG bufferSizeBytes = m_blockFrames;
-            bufferSizeBytes *= bytesPerSample;
 
-            ULONG playSize = sizeof(UAC_ASIO_PLAY_BUFFER_HEADER) + m_outAvailableChannels * bufferSizeBytes * 2;
-            ULONG recSize = sizeof(UAC_ASIO_REC_BUFFER_HEADER) + m_inAvailableChannels * bufferSizeBytes * 2;
+            ULONG blockFrames = 0, bufferSizeBytes = 0, playDataSize = 0, recDataSize = 0;
+            ULONG playSize = 0, recSize = 0, playAllocSize = 0;
 
-            m_driverPlayBufferWithKsProperty = new UCHAR[sizeof(KSPROPERTY) + playSize];
+            // bufferSizeBytes = m_blockFrames * bytesPerSample;
+            // playSize = sizeof(UAC_ASIO_PLAY_BUFFER_HEADER) + m_outAvailableChannels * bufferSizeBytes * 2;
+            // recSize = sizeof(UAC_ASIO_REC_BUFFER_HEADER) + m_inAvailableChannels * bufferSizeBytes * 2;
+            // playAllocSize = sizeof(KSPROPERTY) + playSize;
+            // playDataSize = m_outAvailableChannels * bufferSizeBytes * 2;
+            if (m_blockFrames <= 0 ||
+                FAILED(LongToULong(m_blockFrames, &blockFrames)) ||
+                FAILED(ULongMult(blockFrames, bytesPerSample, &bufferSizeBytes)) ||
+                FAILED(ULongMult(m_outAvailableChannels, bufferSizeBytes, &playDataSize)) ||
+                FAILED(ULongMult(playDataSize, 2, &playDataSize)) ||
+                FAILED(ULongAdd(sizeof(UAC_ASIO_PLAY_BUFFER_HEADER), playDataSize, &playSize)) ||
+                FAILED(ULongAdd(sizeof(KSPROPERTY), playSize, &playAllocSize)) ||
+                FAILED(ULongMult(m_inAvailableChannels, bufferSizeBytes, &recDataSize)) ||
+                FAILED(ULongMult(recDataSize, 2, &recDataSize)) ||
+                FAILED(ULongAdd(sizeof(UAC_ASIO_REC_BUFFER_HEADER), recDataSize, &recSize)))
+            {
+                info_print_(_T("createBuffers : buffer size overflow.\n"));
+                error = ASE_InvalidMode;
+                return error;
+            }
+
+            m_driverPlayBufferWithKsProperty = new UCHAR[playAllocSize];
             m_driverPlayBuffer = (m_driverPlayBufferWithKsProperty != nullptr) ? &(m_driverPlayBufferWithKsProperty[sizeof(KSPROPERTY)]) : nullptr;
             {
                 auto lockRecBuffer = m_recBufferCS.lock();
@@ -1051,7 +1071,7 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, long numChannels
 
                 if (m_audioProperty.CurrentSampleFormat != UACSampleFormat::UAC_SAMPLE_FORMAT_PCM)
                 {
-                    FillMemory((void *)(m_driverPlayBuffer + sizeof(UAC_ASIO_PLAY_BUFFER_HEADER)), m_outAvailableChannels * bufferSizeBytes * 2, DSD_ZERO_BYTE);
+                    FillMemory((void *)(m_driverPlayBuffer + sizeof(UAC_ASIO_PLAY_BUFFER_HEADER)), playDataSize, DSD_ZERO_BYTE);
                 }
 
                 m_playReadyPosition = 0LL;
