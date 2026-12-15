@@ -47,6 +47,7 @@ class AsioBufferObject
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     NTSTATUS SetBuffer(
+        _In_ bool     is32bitProcess,
         _In_ ULONG    recBufferLength,
         _Inout_ PBYTE recBuffer,
         _In_ ULONG    recBufferOffset,
@@ -155,7 +156,7 @@ class AsioBufferObject
     PAGED_CODE_SEG
     NTSTATUS
     LockAndGetSystemAddress(
-        _In_ bool     isInput,
+        _In_ bool     isDriverWritable,
         _In_ PVOID    virtualAddress,
         _In_ ULONG    length,
         _Out_ PMDL &  mdl,
@@ -189,6 +190,7 @@ class AsioBufferObject
     ULONG                                 m_playChannels{0};
     ULONG                                 m_bufferLength{0};
     ULONG                                 m_bufferPeriod{0};
+    ULONG                                 m_bytesPerSample{0};
     LONGLONG                              m_position{0LL};
     LONGLONG                              m_notifyPosition{0LL};
     LONGLONG                              m_readPosition{0LL};

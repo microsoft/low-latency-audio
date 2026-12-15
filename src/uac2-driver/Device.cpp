@@ -2209,13 +2209,17 @@ VOID EvtUSBAudioAcxDriverSetAsioBuffer(
     PBYTE              outBuffer = (PBYTE)irp->UserBuffer;
     ULONG              inBufferLength = irpStack->Parameters.DeviceIoControl.InputBufferLength;
     ULONG              outBufferLength = irpStack->Parameters.DeviceIoControl.OutputBufferLength;
+#ifdef _WIN64
+    const bool is32bitProcess = (IoIs32bitProcess(irp) != FALSE);
+#else // _WIN64
+    const bool is32bitProcess = true;
+#endif
 
     if (circuitContext->AudioIsochronousEngine != nullptr)
     {
-        outDataCb = params.Parameters.Property.ValueCb;
-
         status = circuitContext->AudioIsochronousEngine->SetAsioBuffer(
             WdfRequestGetFileObject(request),
+            is32bitProcess,
             static_cast<ULONG>(outBufferLength),
             (PBYTE)outBuffer,
             0,
@@ -2223,6 +2227,10 @@ VOID EvtUSBAudioAcxDriverSetAsioBuffer(
             (PBYTE)inBuffer,
             sizeof(KSPROPERTY)
         );
+        if (NT_SUCCESS(status))
+        {
+            outDataCb = params.Parameters.Property.ValueCb;
+        }
     }
 
 Exit:

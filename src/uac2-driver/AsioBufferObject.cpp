@@ -81,7 +81,7 @@ _Use_decl_annotations_
 PAGED_CODE_SEG
 NTSTATUS
 AsioBufferObject::LockAndGetSystemAddress(
-    bool    isInput,
+    bool    isDriverWritable,
     PVOID   virtualAddress,
     ULONG   length,
     PMDL &  mdl,
@@ -93,7 +93,7 @@ AsioBufferObject::LockAndGetSystemAddress(
 
     PAGED_CODE();
 
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_ASIO, "%!FUNC! Entry, %!bool!", isInput);
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_ASIO, "%!FUNC! Entry, isDriverWritable = %!bool!", isDriverWritable);
 
     mdl = nullptr;
     isLocked = false;
@@ -123,19 +123,19 @@ AsioBufferObject::LockAndGetSystemAddress(
     mdl = IoAllocateMdl(virtualAddress, length, FALSE, FALSE, nullptr);
     if (mdl == nullptr)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_ASIO, "failed to allocate MDL for %s buffer", isInput ? "rec" : "play");
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_ASIO, "failed to allocate MDL for %s buffer", isDriverWritable ? "writable" : "readonly");
         status = STATUS_INSUFFICIENT_RESOURCES;
         return status;
     }
 
     __try
     {
-        MmProbeAndLockPages(mdl, UserMode, isInput ? IoModifyAccess /* IoWriteAccess */ : IoReadAccess);
+        MmProbeAndLockPages(mdl, UserMode, isDriverWritable ? IoModifyAccess /* IoWriteAccess */ : IoReadAccess);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
         status = GetExceptionCode();
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_ASIO, "failed to lock MDL for play buffer");
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_ASIO, "failed to lock MDL for %s buffer", isDriverWritable ? "writable" : "readonly");
     }
     RETURN_NTSTATUS_IF_FAILED(status);
     isLocked = true;
@@ -143,12 +143,12 @@ AsioBufferObject::LockAndGetSystemAddress(
     systemAddress = MmGetSystemAddressForMdlSafe(mdl, LowPagePriority | MdlMappingNoExecute);
     if (systemAddress == nullptr)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_ASIO, "failed to get system address for %s buffer", isInput ? "rec" : "play");
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_ASIO, "failed to get system address for %s buffer", isDriverWritable ? "writable" : "readonly");
         status = STATUS_INSUFFICIENT_RESOURCES;
         return status;
     }
 
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_ASIO, "%!FUNC! Exit, %!bool!, %p, %u, %p, %!bool!, %p", isInput, virtualAddress, length, mdl, isLocked, systemAddress);
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_ASIO, "%!FUNC! Exit %!STATUS!", status);
 
     return status;
 }
@@ -183,6 +183,7 @@ _Use_decl_annotations_
 PAGED_CODE_SEG
 NTSTATUS
 AsioBufferObject::SetBuffer(
+    bool  is32bitProcess,
     ULONG recBufferLength,
     PBYTE recBuffer,
     ULONG recBufferOffset,
@@ -222,7 +223,7 @@ AsioBufferObject::SetBuffer(
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_recMdlLocked, status = STATUS_DEVICE_BUSY, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_playMdlLocked, status = STATUS_DEVICE_BUSY, status);
 
-    status = LockAndGetSystemAddress(false, playBuffer + playBufferOffset, actualPlayBufferLength, m_playMdl, m_playMdlLocked, systemAddress);
+    status = LockAndGetSystemAddress(true, playBuffer + playBufferOffset, actualPlayBufferLength, m_playMdl, m_playMdlLocked, systemAddress);
     RETURN_NTSTATUS_IF_FAILED(status);
 
     RtlCopyMemory(&playBufferHeader, systemAddress, sizeof(playBufferHeader));
@@ -234,6 +235,7 @@ AsioBufferObject::SetBuffer(
     m_playBuffer = static_cast<PBYTE>(systemAddress) + playBufferHeader.HeaderLength;
     m_playBufferSize = actualPlayBufferLength - playBufferHeader.HeaderLength;
 
+    RETURN_NTSTATUS_IF_TRUE_ACTION((playBufferHeader.Is32bitProcess != 0) ^ is32bitProcess, status = STATUS_INVALID_PARAMETER, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(playBufferHeader.AsioDriverVersion != UAC_ASIO_DRIVER_VERSION, status = STATUS_REVISION_MISMATCH, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(playBufferHeader.PlayChannels > UAC_MAX_ASIO_CHANNELS, status = STATUS_INVALID_PARAMETER, status);
     RETURN_NTSTATUS_IF_TRUE_ACTION(playBufferHeader.RecChannels > UAC_MAX_ASIO_CHANNELS, status = STATUS_INVALID_PARAMETER, status);
@@ -256,10 +258,12 @@ AsioBufferObject::SetBuffer(
     m_recBuffer = static_cast<PBYTE>(systemAddress) + recBufferHeader.HeaderLength;
     m_recBufferSize = actualRecBufferLength - recBufferHeader.HeaderLength;
 
-    ULONG bytesPerSample = USBAudioDataFormat::ConvertSampleTypeToBytesPerSample(m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleType);
+    m_bytesPerSample = USBAudioDataFormat::ConvertSampleTypeToBytesPerSample(m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleType);
+    RETURN_NTSTATUS_IF_TRUE_ACTION((m_bytesPerSample == 0) || (m_bytesPerSample > 4), status = STATUS_INVALID_DEVICE_STATE, status);
+
     ULONG bufferSizeBytes = playBufferHeader.PeriodSamples;
 
-    bufferSizeBytes *= bytesPerSample;
+    bufferSizeBytes *= m_bytesPerSample;
 
     //
     // As per the ASIO specifications, double buffering is used alternately.
@@ -289,7 +293,7 @@ AsioBufferObject::SetBuffer(
     if ((actualPlayBufferLength != expectedPlayBufferLength) || (actualRecBufferLength != expectedRecBufferLength))
     {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_ASIO, "invalid buffer length, IN %u, req %u, OUT %u, req %u", actualRecBufferLength, expectedRecBufferLength, actualPlayBufferLength, expectedPlayBufferLength);
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_ASIO, "playHdr PeriodSamples %u, RecChannels %u, PlayChannels %u, bytesPerSample %u", playBufferHeader.PeriodSamples, playBufferHeader.RecChannels, playBufferHeader.PlayChannels, bytesPerSample);
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_ASIO, "playHdr PeriodSamples %u, RecChannels %u, PlayChannels %u, bytesPerSample %u", playBufferHeader.PeriodSamples, playBufferHeader.RecChannels, playBufferHeader.PlayChannels, m_bytesPerSample);
 
         if ((actualPlayBufferLength < expectedPlayBufferLength) || (actualRecBufferLength < expectedRecBufferLength))
         {
@@ -310,7 +314,7 @@ AsioBufferObject::SetBuffer(
 
     PKEVENT tempNotificationEvent = nullptr;
 #ifdef _WIN64
-    if (playBufferHeader.Is32bitProcess)
+    if (is32bitProcess)
     {
         status = ObReferenceObjectByHandle(
             playBufferHeader.NotificationEvent.p32,
@@ -354,7 +358,7 @@ AsioBufferObject::SetBuffer(
 
     PKEVENT tempOutputReadyEvent = nullptr;
 #ifdef _WIN64
-    if (playBufferHeader.Is32bitProcess)
+    if (is32bitProcess)
     {
         status = ObReferenceObjectByHandle(
             playBufferHeader.OutputReadyEvent.p32,
@@ -499,8 +503,25 @@ ULONG AsioBufferObject::UpdateReadyPosition()
     PAGED_CODE();
     ASSERT(m_recHeader != nullptr);
 
+    //
+    // m_recHeader->ReadyBuffers is incremented using InterlockedIncrement in the user-mode ASIO driver.
+    // Negative values are ignored and the result is saturated to ULONG_MAX.
+    //
     LONG readyBuffers = InterlockedExchange(&m_recHeader->ReadyBuffers, 0);
-    return readyBuffers * m_bufferPeriod;
+
+    if (readyBuffers < 0)
+    {
+        return 0;
+    }
+
+    ULONGLONG readySamples = static_cast<ULONGLONG>(readyBuffers) * m_bufferPeriod;
+
+    if (readySamples > ULONG_MAX)
+    {
+        readySamples = ULONG_MAX;
+    }
+
+    return static_cast<ULONG>(readySamples);
 }
 
 _Use_decl_annotations_
@@ -522,7 +543,6 @@ AsioBufferObject::CopyFromAsioToOutputData(
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
-    ULONG    samples = length / bytesPerBlock;
 
     PAGED_CODE();
 
@@ -534,15 +554,24 @@ AsioBufferObject::CopyFromAsioToOutputData(
 
     IF_TRUE_ACTION_JUMP(outBuffer == nullptr, status = STATUS_INVALID_PARAMETER, CopyFromAsioToOutputData_Exit);
     IF_TRUE_ACTION_JUMP(length == 0, status = STATUS_INVALID_PARAMETER, CopyFromAsioToOutputData_Exit);
+    IF_TRUE_ACTION_JUMP(bytesPerBlock == 0, status = STATUS_INVALID_PARAMETER, CopyFromAsioToOutputData_Exit);
     IF_TRUE_ACTION_JUMP(m_deviceContext == nullptr, status = STATUS_UNSUCCESSFUL, CopyFromAsioToOutputData_Exit);
+
+    const ULONG samples = length / bytesPerBlock;
+
+    IF_TRUE_ACTION_JUMP((usbBytesPerSample == 0) || (usbBytesPerSample > m_bytesPerSample), status = STATUS_INVALID_DEVICE_STATE, CopyFromAsioToOutputData_Exit);
+    IF_TRUE_ACTION_JUMP(samples >= m_bufferLength, status = STATUS_INVALID_PARAMETER, CopyFromAsioToOutputData_Exit);
+
+    const ULONG usbChannels = m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.UsbChannels;
+
+    IF_TRUE_ACTION_JUMP((static_cast<ULONGLONG>(usbChannels) * usbBytesPerSample) > bytesPerBlock, status = STATUS_INVALID_DEVICE_STATE, CopyFromAsioToOutputData_Exit);
 
     LONGLONG asioPosition = m_readPosition;
     m_readPosition += samples;
-    ULONG asioReadStartIndex = (ULONG)((asioPosition + m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.PreSendFrames) % (m_bufferLength));
-    ULONG asioReadEndIndex = (ULONG)((asioPosition + samples + m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.PreSendFrames) % (m_bufferLength));
-
-    ULONG asioSampleSize = USBAudioDataFormat::ConvertSampleTypeToBytesPerSample(m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleType);
-    ULONG asioByteOffset = asioSampleSize - usbBytesPerSample;
+    const ULONG asioReadStartIndex = (ULONG)((asioPosition + m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.PreSendFrames) % (m_bufferLength));
+    const ULONG asioReadEndIndex = (ULONG)((asioPosition + samples + m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.PreSendFrames) % (m_bufferLength));
+    const ULONG asioSampleSize = m_bytesPerSample;
+    const ULONG asioByteOffset = asioSampleSize - usbBytesPerSample;
 
     //
     // ASIO provides audio samples in a non-interleaved format. These samples
@@ -555,7 +584,7 @@ AsioBufferObject::CopyFromAsioToOutputData(
         for (ULONG asioCh = 0; asioCh < m_playChannels; ++asioCh)
         {
             ULONG usbCh = asioCh;
-            if (usbCh >= m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.UsbChannels)
+            if (usbCh >= usbChannels)
             {
                 // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_ASIO, "ASIO OUT channel %u is not mapped", asioCh);
                 continue;
@@ -574,12 +603,16 @@ AsioBufferObject::CopyFromAsioToOutputData(
                 case 1:
                     for (ULONG index = 0; index < samplesFirst; ++index)
                     {
-                        outBuffer[index * bytesPerBlock + usbCh * usbBytesPerSample] = asioBuffer[(asioReadStartIndex + index) * asioSampleSize + asioByteOffset];
+                        volatile BYTE * src = &(asioBuffer[(asioReadStartIndex + index) * asioSampleSize + asioByteOffset]);
+                        BYTE *          dst = &(outBuffer[index * bytesPerBlock + usbCh * usbBytesPerSample]);
+
+                        *dst = *src;
                     }
                     for (ULONG index = samplesFirst; index < samples; ++index)
                     {
                         volatile BYTE * src = &(asioBuffer[(index - samplesFirst) * asioSampleSize + asioByteOffset]);
                         BYTE *          dst = &(outBuffer[index * bytesPerBlock + usbCh * usbBytesPerSample]);
+
                         *dst = *src;
                     }
                     break;
@@ -631,10 +664,14 @@ AsioBufferObject::CopyFromAsioToOutputData(
     case UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT: {
         ASSERT(usbBytesPerSample == 4);
         ASSERT(asioSampleSize == 4);
+        if ((usbBytesPerSample != 4) || (asioSampleSize != 4))
+        {
+            break;
+        }
         for (ULONG asioCh = 0; asioCh < m_playChannels; ++asioCh)
         {
             ULONG usbCh = asioCh;
-            if (usbCh >= m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.UsbChannels)
+            if (usbCh >= usbChannels)
             {
                 // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_ASIO, "ASIO OUT channel %u is not mapped", asioCh);
                 continue;
@@ -683,7 +720,6 @@ AsioBufferObject::CopyToAsioFromInputData(
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
-    ULONG    samples = length / bytesPerBlock;
 
     PAGED_CODE();
 
@@ -695,16 +731,25 @@ AsioBufferObject::CopyToAsioFromInputData(
 
     IF_TRUE_ACTION_JUMP(inBuffer == nullptr, status = STATUS_INVALID_PARAMETER, CopyToAsioFromInputData_Exit);
     IF_TRUE_ACTION_JUMP(length == 0, status = STATUS_INVALID_PARAMETER, CopyToAsioFromInputData_Exit);
+    IF_TRUE_ACTION_JUMP(bytesPerBlock == 0, status = STATUS_INVALID_PARAMETER, CopyToAsioFromInputData_Exit);
     IF_TRUE_ACTION_JUMP(m_deviceContext == nullptr, status = STATUS_UNSUCCESSFUL, CopyToAsioFromInputData_Exit);
+
+    const ULONG samples = length / bytesPerBlock;
+
+    IF_TRUE_ACTION_JUMP((usbBytesPerSample == 0) || (usbBytesPerSample > m_bytesPerSample), status = STATUS_INVALID_DEVICE_STATE, CopyToAsioFromInputData_Exit);
+    IF_TRUE_ACTION_JUMP(samples >= m_bufferLength, status = STATUS_INVALID_PARAMETER, CopyToAsioFromInputData_Exit);
+
+    const ULONG usbChannels = m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.UsbChannels;
+
+    IF_TRUE_ACTION_JUMP((static_cast<ULONGLONG>(usbChannels) * usbBytesPerSample) > bytesPerBlock, status = STATUS_INVALID_DEVICE_STATE, CopyToAsioFromInputData_Exit);
 
     LONGLONG asioPosition = m_writePosition;
     m_writePosition += samples;
 
     const ULONG asioWriteStartIndex = (ULONG)((asioPosition) % (m_bufferLength));
     const ULONG asioWriteEndIndex = (ULONG)((asioPosition + samples) % (m_bufferLength));
-
-    ULONG asioSampleSize = USBAudioDataFormat::ConvertSampleTypeToBytesPerSample(m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleType);
-    ULONG asioByteOffset = asioSampleSize - usbBytesPerSample;
+    const ULONG asioSampleSize = m_bytesPerSample;
+    const ULONG asioByteOffset = asioSampleSize - usbBytesPerSample;
 
     switch (m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.CurrentSampleFormat)
     {
@@ -712,7 +757,7 @@ AsioBufferObject::CopyToAsioFromInputData(
         for (ULONG asioCh = 0; asioCh < m_recChannels; ++asioCh)
         {
             ULONG usbCh = asioCh;
-            if (usbCh >= m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.UsbChannels)
+            if (usbCh >= usbChannels)
             {
                 // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_ASIO, "ASIO IN channel %u is not mapped", asioCh);
                 continue;
@@ -809,10 +854,14 @@ AsioBufferObject::CopyToAsioFromInputData(
     case UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT: {
         ASSERT(usbBytesPerSample == 4);
         ASSERT(asioSampleSize == 4);
+        if ((usbBytesPerSample != 4) || (asioSampleSize != 4))
+        {
+            break;
+        }
         for (ULONG asioCh = 0; asioCh < m_recChannels; ++asioCh)
         {
             ULONG usbCh = asioCh;
-            if (usbCh >= m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.UsbChannels)
+            if (usbCh >= usbChannels)
             {
                 // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_ASIO, "ASIO IN channel %u is not mapped", asioCh);
                 continue;

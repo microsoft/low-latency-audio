@@ -4054,6 +4054,8 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
     PAGED_CODE();
 
     KeQuerySystemTime(&systemTime);
+
+    AcquireStreamWaitLock();
     if (m_asioOwner != nullptr || systemTime.QuadPart < m_deviceContext->ResetEnableTime.QuadPart) //
     {
         status = STATUS_ACCESS_DENIED;
@@ -4088,8 +4090,6 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
                 }
             }
         });
-
-        AcquireStreamWaitLock();
 
         if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
         {
@@ -4169,9 +4169,9 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
             status = NotifyAllPinsDataFormatChange(true, inputDataFormatBeforeChange, inputDataFormatAfterChange);
             IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
         }
-    Exit_BeforeWaitLockRelease:
-        ReleaseStreamWaitLock();
     }
+Exit_BeforeWaitLockRelease:
+    ReleaseStreamWaitLock();
     return status;
 }
 
@@ -4271,6 +4271,7 @@ PAGED_CODE_SEG
 _Use_decl_annotations_
 NTSTATUS AudioIsochronousEngine::SetAsioBuffer(
     WDFFILEOBJECT fileObject,
+    bool          is32bitProcess,
     ULONG         recBufferLength,
     PBYTE         recBuffer,
     ULONG         recBufferOffset,
@@ -4284,6 +4285,7 @@ NTSTATUS AudioIsochronousEngine::SetAsioBuffer(
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
+    AcquireStreamWaitLock();
     AcquireAsioWaitLock();
 
     IF_TRUE_ACTION_JUMP(m_asioOwner == nullptr, status = STATUS_INVALID_DEVICE_STATE;, Exit_BeforeWaitLockRelease);
@@ -4293,7 +4295,7 @@ NTSTATUS AudioIsochronousEngine::SetAsioBuffer(
     m_asioBufferObject = AsioBufferObject::Create(m_deviceContext, this);
     IF_TRUE_ACTION_JUMP(m_asioBufferObject == nullptr, status = STATUS_INSUFFICIENT_RESOURCES, Exit_BeforeWaitLockRelease);
 
-    status = m_asioBufferObject->SetBuffer(recBufferLength, recBuffer, recBufferOffset, playBufferLength, playBuffer, playBufferOffset);
+    status = m_asioBufferObject->SetBuffer(is32bitProcess, recBufferLength, recBuffer, recBufferOffset, playBufferLength, playBuffer, playBufferOffset);
 
 Exit_BeforeWaitLockRelease:
     if (!NT_SUCCESS(status) && (m_asioBufferObject != nullptr))
@@ -4303,6 +4305,7 @@ Exit_BeforeWaitLockRelease:
     }
 
     ReleaseAsioWaitLock();
+    ReleaseStreamWaitLock();
 
     return status;
 }
@@ -4317,6 +4320,7 @@ NTSTATUS AudioIsochronousEngine::UnsetAsioBuffer(
 
     PAGED_CODE();
 
+    AcquireStreamWaitLock();
     AcquireAsioWaitLock();
     IF_TRUE_ACTION_JUMP(m_asioOwner == nullptr, status = STATUS_INVALID_DEVICE_STATE;, Exit_BeforeWaitLockRelease);
     IF_TRUE_ACTION_JUMP(m_asioOwner != fileObject, status = STATUS_ACCESS_DENIED;, Exit_BeforeWaitLockRelease);
@@ -4334,6 +4338,7 @@ NTSTATUS AudioIsochronousEngine::UnsetAsioBuffer(
 
 Exit_BeforeWaitLockRelease:
     ReleaseAsioWaitLock();
+    ReleaseStreamWaitLock();
 
     return status;
 }
