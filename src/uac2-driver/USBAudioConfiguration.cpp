@@ -8842,7 +8842,11 @@ USBAudioConfiguration::ParseDescriptors(PUSB_CONFIGURATION_DESCRIPTOR usbConfigu
     }
     if (m_deviceContext->DeviceName != nullptr)
     {
-        RtlStringCchCopyW(m_deviceContext->ProductName, UAC_MAX_PRODUCT_NAME_LENGTH, m_deviceContext->DeviceName);
+        NTSTATUS copyStatus = RtlStringCchCopyW(m_deviceContext->ProductName, UAC_MAX_PRODUCT_NAME_LENGTH, m_deviceContext->DeviceName);
+        if (!NT_SUCCESS(copyStatus))
+        {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! product name truncated %!STATUS!", copyStatus);
+        }
     }
 
     if (m_deviceContext->SerialNumber == nullptr)

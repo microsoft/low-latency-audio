@@ -626,6 +626,16 @@ void AudioIsochronousEngine::BuildChannelMap()
     m_audioStreamPropertySet.AudioProperty.InputAsioChannels = min(m_audioStreamPropertySet.InputProperty.UsbChannels, UAC_MAX_ASIO_CHANNEL);
     m_audioStreamPropertySet.AudioProperty.OutputAsioChannels = min(m_audioStreamPropertySet.OutputProperty.UsbChannels, UAC_MAX_ASIO_CHANNEL);
 
+    if (!m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
+    {
+        m_audioStreamPropertySet.AudioProperty.InputAsioChannels = 0;
+    }
+
+    if (!m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
+    {
+        m_audioStreamPropertySet.AudioProperty.OutputAsioChannels = 0;
+    }
+
     for (ULONG asioInChannel = 0; asioInChannel < m_audioStreamPropertySet.AudioProperty.InputAsioChannels; asioInChannel++)
     {
         WDFMEMORY memory = nullptr;
@@ -634,14 +644,22 @@ void AudioIsochronousEngine::BuildChannelMap()
 
         if (NT_SUCCESS(status))
         {
-            RtlStringCchCopyW(m_inputAsioChannelName[asioInChannel], UAC_MAX_CHANNEL_NAME_LENGTH, channelName);
+            NTSTATUS copyStatus = RtlStringCchCopyW(m_inputAsioChannelName[asioInChannel], UAC_MAX_CHANNEL_NAME_LENGTH, channelName);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", asioInChannel, copyStatus);
+            }
             WdfObjectDelete(memory);
             memory = nullptr;
             channelName = nullptr;
         }
         else
         {
-            RtlStringCchCopyW(m_inputAsioChannelName[asioInChannel], UAC_MAX_CHANNEL_NAME_LENGTH, m_audioStreamPropertySet.AudioProperty.ProductName);
+            NTSTATUS copyStatus = RtlStringCchCopyW(m_inputAsioChannelName[asioInChannel], UAC_MAX_CHANNEL_NAME_LENGTH, m_audioStreamPropertySet.AudioProperty.ProductName);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", asioInChannel, copyStatus);
+            }
         }
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - in asio channel name [%d] %ws", asioInChannel, m_inputAsioChannelName[asioInChannel]);
     }
@@ -654,14 +672,22 @@ void AudioIsochronousEngine::BuildChannelMap()
 
         if (NT_SUCCESS(status))
         {
-            RtlStringCchCopyW(m_outputAsioChannelName[asioOutChannel], UAC_MAX_CHANNEL_NAME_LENGTH, channelName);
+            NTSTATUS copyStatus = RtlStringCchCopyW(m_outputAsioChannelName[asioOutChannel], UAC_MAX_CHANNEL_NAME_LENGTH, channelName);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", asioOutChannel, copyStatus);
+            }
             WdfObjectDelete(memory);
             memory = nullptr;
             channelName = nullptr;
         }
         else
         {
-            RtlStringCchCopyW(m_outputAsioChannelName[asioOutChannel], UAC_MAX_CHANNEL_NAME_LENGTH, m_audioStreamPropertySet.AudioProperty.ProductName);
+            NTSTATUS copyStatus = RtlStringCchCopyW(m_outputAsioChannelName[asioOutChannel], UAC_MAX_CHANNEL_NAME_LENGTH, m_audioStreamPropertySet.AudioProperty.ProductName);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", asioOutChannel, copyStatus);
+            }
         }
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - out asio channel name [%d] %ws", asioOutChannel, m_outputAsioChannelName[asioOutChannel]);
     }
@@ -3800,10 +3826,14 @@ AudioIsochronousEngine::GetChannelInfo(
 
     static_assert((static_cast<ULONGLONG>(offsetof(UAC_GET_CHANNEL_INFO_CONTEXT, Channel)) + (static_cast<ULONGLONG>(sizeof(UAC_CHANNEL_INFO)) * (UAC_MAX_ASIO_CHANNEL * 2))) <= MAXULONG, "UAC_GET_CHANNEL_INFO_CONTEXT size overflows ULONG");
 
+    static_assert(RTL_NUMBER_OF_FIELD(UAC_CHANNEL_INFO, Name) == UAC_MAX_CHANNEL_NAME_LENGTH, "UAC_CHANNEL_INFO::Name length mismatch");
+
     PAGED_CODE();
 
-    const ULONG inputAsioChannels = m_audioStreamPropertySet.AudioProperty.InputAsioChannels;
-    const ULONG outputAsioChannels = m_audioStreamPropertySet.AudioProperty.OutputAsioChannels;
+    const bool  hasInput = m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface();
+    const bool  hasOutput = m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface();
+    const ULONG inputAsioChannels = hasInput ? m_audioStreamPropertySet.AudioProperty.InputAsioChannels : 0;
+    const ULONG outputAsioChannels = hasOutput ? m_audioStreamPropertySet.AudioProperty.OutputAsioChannels : 0;
 
     minValueSize = 0;
 
@@ -3831,22 +3861,21 @@ AudioIsochronousEngine::GetChannelInfo(
     {
         RtlZeroMemory(channelInfo, minValueSize);
         channelInfo->NumChannels = numChannels;
-        BOOL  input = ((inputAsioChannels != 0) && m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface()) ? TRUE : FALSE;
-        ULONG asioCh = 0;
         for (ULONG i = 0; i < numChannels; ++i)
         {
-            RtlStringCchCopyW(channelInfo->Channel[i].Name, UAC_MAX_CHANNEL_NAME_LENGTH, input ? m_inputAsioChannelName[asioCh] : m_outputAsioChannelName[asioCh]);
+            const BOOL  input = (i < inputAsioChannels) ? TRUE : FALSE;
+            const ULONG asioCh = input ? i : (i - inputAsioChannels);
+
+            NTSTATUS copyStatus = RtlStringCchCopyW(channelInfo->Channel[i].Name, UAC_MAX_CHANNEL_NAME_LENGTH, input ? m_inputAsioChannelName[asioCh] : m_outputAsioChannelName[asioCh]);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", i, copyStatus);
+            }
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - channel info. channel name [%d] %ws", i, channelInfo->Channel[i].Name);
             channelInfo->Channel[i].Index = asioCh;
             channelInfo->Channel[i].IsInput = input;
             channelInfo->Channel[i].IsActive = 0;     // not used
             channelInfo->Channel[i].ChannelGroup = 0; // not used
-            ++asioCh;
-            if (input && asioCh >= inputAsioChannels)
-            {
-                input = FALSE;
-                asioCh = 0;
-            }
         }
         status = STATUS_SUCCESS;
     }
@@ -3862,6 +3891,8 @@ NTSTATUS AudioIsochronousEngine::GetClockInfo(
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
+
+    static_assert(RTL_NUMBER_OF_FIELD(UAC_CLOCK_INFO, Name) == UAC_MAX_CLOCK_SOURCE_NAME_LENGTH, "UAC_CLOCK_INFO::Name length mismatch");
 
     PAGED_CODE();
 
@@ -3887,7 +3918,11 @@ NTSTATUS AudioIsochronousEngine::GetClockInfo(
             clockInfo->ClockSource[i].AssociatedGroup = 0;   // not used
             clockInfo->ClockSource[i].IsCurrentSource = 1;
             clockInfo->ClockSource[i].IsLocked = 0;          // not used
-            RtlStringCchCopyW(clockInfo->ClockSource[i].Name, UAC_MAX_CLOCK_SOURCE_NAME_LENGTH, L"Internal");
+            NTSTATUS copyStatus = RtlStringCchCopyW(clockInfo->ClockSource[i].Name, UAC_MAX_CLOCK_SOURCE_NAME_LENGTH, L"Internal");
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! clock source name [%u] truncated %!STATUS!", i, copyStatus);
+            }
         }
         status = STATUS_SUCCESS;
     }
