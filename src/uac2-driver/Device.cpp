@@ -85,6 +85,15 @@ static const UAC_LATENCY_OFFSET_LIST g_LatencyOffsetList[] = {
 };
 
 //
+// Upper limit of the ASIO device symbolic link name (in bytes, excluding the null terminator).
+// The value is a device interface symbolic link name (e.g. "\\?\USB#VID_xxxx&PID_xxxx#...#{guid}\...").
+// Its length depends on the hardware ID, instance ID, interface class GUID and reference string.
+// 2048 characters gives enough headroom for real-world symbolic link names while capping the non-paged pool allocation.
+//
+constexpr ULONG g_MaxAsioDevicePathCb = 2048 * sizeof(WCHAR);
+static_assert(g_MaxAsioDevicePathCb + sizeof(WCHAR) <= UNICODE_STRING_MAX_BYTES, "g_MaxAsioDevicePathCb is too large");
+
+//
 //  Local function prototypes
 //
 
@@ -2594,7 +2603,7 @@ VOID EvtUSBAudioAcxDriverSetAsioDevice(
             (params.Parameters.Property.ControlCb != 0) ||
             (params.Parameters.Property.Value == nullptr) ||
             (params.Parameters.Property.ValueCb == 0) ||
-            (params.Parameters.Property.ValueCb > (UNICODE_STRING_MAX_BYTES - sizeof(WCHAR)))
+            (params.Parameters.Property.ValueCb > g_MaxAsioDevicePathCb)
         ),
         ASSERT(FALSE);
         status = STATUS_INVALID_PARAMETER;,
@@ -2609,22 +2618,34 @@ VOID EvtUSBAudioAcxDriverSetAsioDevice(
         PWCHAR                unicodeStrings = nullptr;
         const size_t          copyBytes = (params.Parameters.Property.ValueCb / sizeof(WCHAR)) * sizeof(WCHAR);
         const size_t          unicodeStringsBytes = copyBytes + sizeof(WCHAR);
+        const size_t          copyChars = copyBytes / sizeof(WCHAR);
         WDF_OBJECT_ATTRIBUTES attributes{};
 
         WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
         attributes.ParentObject = request;
 
         //
-        // The ASIO device selection string passed in is not null-terminated,
+        // The ASIO device symbolic link name passed in is not null-terminated,
         // so ensure it is null-terminated before treating it as a UNICODE_STRING.
-        // An odd trailing byte (partial WCHAR) is discarded.
+        // An odd trailing byte (partial WCHAR) is intentionally accepted and discarded.
+        // copyBytes is bounded by g_MaxAsioDevicePathCb, so no overflow occurs.
         //
         status = WdfMemoryCreate(&attributes, NonPagedPoolNx, DRIVER_TAG, unicodeStringsBytes, &unicodeMemory, (PVOID *)&unicodeStrings);
         IF_FAILED_JUMP(status, Exit);
 
         RtlZeroMemory(unicodeStrings, unicodeStringsBytes);
         RtlCopyMemory(unicodeStrings, params.Parameters.Property.Value, copyBytes);
-        RtlInitUnicodeString(&asioDevice, unicodeStrings);
+
+        //
+        // Set Length / MaximumLength explicitly instead of relying on RtlInitUnicodeString.
+        // Length stops at the first embedded null (if any), keeping the previous semantics.
+        //
+        asioDevice.Buffer = unicodeStrings;
+        asioDevice.Length = static_cast<USHORT>(wcsnlen(unicodeStrings, copyChars) * sizeof(WCHAR));
+        asioDevice.MaximumLength = static_cast<USHORT>(unicodeStringsBytes);
+
+        IF_TRUE_ACTION_JUMP((asioDevice.Length == 0), status = STATUS_INVALID_PARAMETER;, Exit);
+
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - asio device %wZ", &asioDevice);
 
         WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
