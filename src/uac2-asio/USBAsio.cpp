@@ -24,6 +24,7 @@ Environment:
 --*/
 
 #include "framework.h"
+#include <new>
 #include <devioctl.h>
 #include <initguid.h> // Guid definition
 #include <ks.h>
@@ -137,7 +138,7 @@ CUSBAsio::CreateInstance(
     HRESULT * result
 )
 {
-    return (CUnknown *)new CUSBAsio(unknown, result);
+    return (CUnknown *)new (std::nothrow) CUSBAsio(unknown, result);
 }
 
 _Use_decl_annotations_
@@ -1051,12 +1052,12 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, long numChannels
                 return error;
             }
 
-            m_driverPlayBufferWithKsProperty = new UCHAR[playAllocSize];
+            m_driverPlayBufferWithKsProperty = new (std::nothrow) UCHAR[playAllocSize];
             m_driverPlayBuffer = (m_driverPlayBufferWithKsProperty != nullptr) ? &(m_driverPlayBufferWithKsProperty[sizeof(KSPROPERTY)]) : nullptr;
             {
                 auto lockRecBuffer = m_recBufferCS.lock();
                 callDisposeBuffers = true;
-                m_driverRecBuffer = new UCHAR[recSize];
+                m_driverRecBuffer = new (std::nothrow) UCHAR[recSize];
                 if (m_driverPlayBuffer == nullptr || m_driverRecBuffer == nullptr)
                 {
                     info_print_(_T("createBuffers : insufficient resources.\n"));
@@ -1625,7 +1626,7 @@ bool CUSBAsio::GetDesiredPath()
         return isSuccess;
     }
 
-    m_desiredPath = new TCHAR[MAX_PATH];
+    m_desiredPath = new (std::nothrow) TCHAR[MAX_PATH];
 
     if (m_desiredPath == nullptr)
     {
@@ -1964,9 +1965,8 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
         double dueTime;
     } ASIO_STATISTICS, *PASIO_STATISTICS;
 
-    PASIO_STATISTICS stats = new ASIO_STATISTICS[statsSize];
-
-    LARGE_INTEGER performanceFreq = {0};
+    PASIO_STATISTICS stats = new (std::nothrow) ASIO_STATISTICS[statsSize];
+    LARGE_INTEGER    performanceFreq = {0};
     QueryPerformanceFrequency(&performanceFreq);
 
     ULONGLONG lastAsioCallbackPC = {0};
@@ -2084,7 +2084,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
 
                         double measuredPeriod = (double)((currentPC.QuadPart - lastAsioCallbackPC) * 1000000) / (double)(performanceFreq.QuadPart);
 
-                        if (lastAsioCallbackPC != 0 && statsPos < statsSize)
+                        if ((lastAsioCallbackPC != 0) && (statsPos < statsSize) && (stats != nullptr))
                         {
                             stats[statsPos].dueTime = measuredPeriod;
                             ++statsPos;
@@ -2166,7 +2166,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
     } while (!done);
     info_print_(_T("exiting worker thread...\n"));
 #ifdef ASIO_THREAD_STATISTICS
-    if (statsPos != 0)
+    if ((statsPos != 0) && (stats != nullptr))
     {
         double dueTimeTotal = 0;
         for (ULONG i = 0; i < statsPos; ++i)
@@ -2195,7 +2195,10 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
 #endif
         info_print_(_T("- ASIO Callback %5u(times), DueTime Calc %5d(us), Avg %5d(us), Stddev %5d(us), Max %5d(us), Min %5d(us)\n"), statsPos, (LONG)idealPeriod, (LONG)dueTimeAvg, (LONG)dueTimeStddev, (LONG)dueTimeMax, (LONG)dueTimeMin);
     }
-    delete[] stats;
+    if (stats != nullptr)
+    {
+        delete[] stats;
+    }
 #endif
     InterlockedDecrement(&g_WorkerThread);
     return 0;
