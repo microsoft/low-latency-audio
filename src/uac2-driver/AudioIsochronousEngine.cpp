@@ -3954,6 +3954,8 @@ NTSTATUS AudioIsochronousEngine::SetSampleFormat(
 
     PAGED_CODE();
 
+    AcquireStreamWaitLock();
+
     if ((toULong(sampleFormat) >= toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_LAST_ENTRY)) ||
         ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(sampleFormat))) == 0))
     {
@@ -3968,8 +3970,11 @@ NTSTATUS AudioIsochronousEngine::SetSampleFormat(
         ULONG formatType = 0;
         ULONG format = 0;
 
-        AcquireStreamWaitLock();
-
+        //
+        // The ISO stream is intentionally not restarted here.
+        // The caller must call ChangeSampleRate() right after SetSampleFormat(),
+        // and ChangeSampleRate() restarts the stream.
+        //
         StopIsoStream();
         m_audioStreamPropertySet.DesiredSampleFormat = sampleFormat;
         status = USBAudioDataFormat::ConvertFormatToSampleFormat(sampleFormat, formatType, format);
@@ -3977,8 +3982,9 @@ NTSTATUS AudioIsochronousEngine::SetSampleFormat(
         {
             status = ActivateAudioInterface(m_audioStreamPropertySet.AudioProperty.SampleRate, formatType, format, m_audioStreamPropertySet.InputProperty.BytesPerSample, m_audioStreamPropertySet.InputProperty.ValidBitsPerSample, m_audioStreamPropertySet.OutputProperty.BytesPerSample, m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample);
         }
-        ReleaseStreamWaitLock();
     }
+    ReleaseStreamWaitLock();
+
     return status;
 }
 

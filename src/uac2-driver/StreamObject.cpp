@@ -2289,6 +2289,9 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
 
         if (!IsMixingEngineThreadReady())
         {
+            //
+            // Ignore overloads detected in the DPC before the mixing engine thread is ready.
+            //
             continue;
         }
 
@@ -2318,6 +2321,11 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
         {
             inElapsedTimeAfterDpc = (LONG)((LONGLONG)currentTimePCUs - m_outputIsoRequestCompletionTime.LastTimeUs);
         }
+
+        //
+        // Reflect the overload detected in CompleteRequest() (DISPATCH_LEVEL).
+        //
+        InterlockedExchange(&m_overloadDetected, FALSE); // clear only
 
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control
@@ -2633,6 +2641,9 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
 
         if (!IsMixingEngineThreadReady())
         {
+            //
+            // Ignore overloads detected in the DPC before the mixing engine thread is ready.
+            //
             continue;
         }
 
@@ -2651,6 +2662,11 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
         SaveWakeUpTimePCUs(currentTimePCUs);
 
         ULONG pcDiffUs = static_cast<ULONG>(GetWakeUpDiffPCUs());
+
+        //
+        // Reflect the overload detected in CompleteRequest() (DISPATCH_LEVEL).
+        //
+        InterlockedExchange(&m_overloadDetected, FALSE); // clear only
 
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control

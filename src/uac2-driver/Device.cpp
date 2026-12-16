@@ -2754,8 +2754,6 @@ VOID EvtUSBAudioAcxDriverGetAsioDevice(
     ASSERT(params.Parameters.Property.Verb == AcxPropertyVerbGet);
     ASSERT(params.Parameters.Property.Control == nullptr);
     ASSERT(params.Parameters.Property.ControlCb == 0);
-    ASSERT(params.Parameters.Property.Value != nullptr);
-    ASSERT(0 < params.Parameters.Property.ValueCb);
 
     CODEC_CIRCUIT_CONTEXT * circuitContext = GetCircuitContext((ACXCIRCUIT)object);
     ASSERT(circuitContext != nullptr);
@@ -2768,7 +2766,7 @@ VOID EvtUSBAudioAcxDriverGetAsioDevice(
             (params.Parameters.Property.Verb != AcxPropertyVerbGet) ||
             (params.Parameters.Property.Control != nullptr) ||
             (params.Parameters.Property.ControlCb != 0) ||
-            (params.Parameters.Property.Value == nullptr) ||
+            ((params.Parameters.Property.ValueCb != 0) && (params.Parameters.Property.Value == nullptr)) ||
             (params.Parameters.Property.ValueCb > (UNICODE_STRING_MAX_BYTES - sizeof(WCHAR)))
         ),
         ASSERT(FALSE);
@@ -2807,17 +2805,22 @@ VOID EvtUSBAudioAcxDriverGetAsioDevice(
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - asio device %wZ", &asioDevice);
 
             const ULONG requiredCb = static_cast<ULONG>(asioDevice.Length + sizeof(WCHAR));
-            if (params.Parameters.Property.ValueCb >= requiredCb)
+            if (params.Parameters.Property.ValueCb == 0)
+            {
+                // Size query.
+                status = STATUS_BUFFER_OVERFLOW;
+            }
+            else if (params.Parameters.Property.ValueCb < requiredCb)
+            {
+                status = STATUS_BUFFER_TOO_SMALL;
+            }
+            else
             {
                 RtlZeroMemory(params.Parameters.Property.Value, params.Parameters.Property.ValueCb);
                 if ((asioDevice.Buffer != nullptr) && (asioDevice.Length != 0))
                 {
                     RtlCopyMemory(params.Parameters.Property.Value, asioDevice.Buffer, asioDevice.Length);
                 }
-            }
-            else
-            {
-                status = STATUS_BUFFER_TOO_SMALL;
             }
             outDataCb = requiredCb;
         }
