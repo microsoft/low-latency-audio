@@ -3416,33 +3416,37 @@ AudioIsochronousEngine::StreamSetDataFormat(
             }
         }
         status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
-        bool inputChanged = false;
-        bool outputChanged = false;
+
+        // Compare the formats the device has now with the previous ones. A change that failed before it
+        // committed anything leaves both as they were. One that failed after committing, for example when
+        // an alternate setting can't be selected, can leave a direction changed.
+        NTSTATUS formatStatus = GetCurrentDataFormat(true, inputDataFormatAfterChange);
+        if (NT_SUCCESS(formatStatus))
+        {
+            formatStatus = GetCurrentDataFormat(false, outputDataFormatAfterChange);
+        }
+        auto isChanged = [](ACXDATAFORMAT before, ACXDATAFORMAT after) -> bool {
+            return (before != nullptr) && (after != nullptr) && !AcxDataFormatIsEqual(before, after);
+        };
+        const bool inputChanged = !NT_SUCCESS(formatStatus) || isChanged(inputDataFormatBeforeChange, inputDataFormatAfterChange);
+        const bool outputChanged = !NT_SUCCESS(formatStatus) || isChanged(outputDataFormatBeforeChange, outputDataFormatAfterChange);
+
+        // The clients of a direction whose format changed stay silent until they run again with the new
+        // format. If the change succeeded, they're told about it below. The clients of the other direction
+        // keep running. The mixing threads that copy their packets stopped with the isochronous stream, so
+        // nothing copies until it restarts.
+        m_rtPacketObject->Pause(inputChanged, outputChanged);
+
+        ACXDATAFORMAT previousDataFormat = isInput ? inputDataFormatBeforeChange : outputDataFormatBeforeChange;
+        if (!NT_SUCCESS(status) && (previousDataFormat != nullptr) && !(isInput ? inputChanged : outputChanged))
+        {
+            // The requesting direction keeps its previous format, so the clients running with it keep copying with it.
+            NTSTATUS restoreStatus = m_rtPacketObject->SetDataFormat(isInput, previousDataFormat);
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, " - format change failed %!STATUS!, restored the previous packet format %!STATUS!", status, restoreStatus);
+        }
         if (NT_SUCCESS(status))
         {
-            status = GetCurrentDataFormat(true, inputDataFormatAfterChange);
-            if (NT_SUCCESS(status))
-            {
-                status = GetCurrentDataFormat(false, outputDataFormatAfterChange);
-            }
-            inputChanged = !NT_SUCCESS(status) || ((inputDataFormatBeforeChange != nullptr) && (inputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(inputDataFormatBeforeChange, inputDataFormatAfterChange));
-            outputChanged = !NT_SUCCESS(status) || ((outputDataFormatBeforeChange != nullptr) && (outputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(outputDataFormatBeforeChange, outputDataFormatAfterChange));
-
-            // The clients of a direction whose format changed stay silent until they run again with the new
-            // format, and are told about the change below. The clients of the other direction keep running.
-            // The mixing threads that copy their packets stopped with the isochronous stream, so nothing
-            // copies until it restarts.
-            m_rtPacketObject->Pause(inputChanged, outputChanged);
-        }
-        else
-        {
-            // The device keeps its previous format, so the clients running with it keep copying with it.
-            ACXDATAFORMAT previousDataFormat = isInput ? inputDataFormatBeforeChange : outputDataFormatBeforeChange;
-            if (previousDataFormat != nullptr)
-            {
-                NTSTATUS restoreStatus = m_rtPacketObject->SetDataFormat(isInput, previousDataFormat);
-                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, " - format change failed %!STATUS!, restored the previous packet format %!STATUS!", status, restoreStatus);
-            }
+            status = formatStatus;
         }
 
         // Restart the streams that were running, with the new settings, or with the previous
