@@ -88,8 +88,8 @@ CStreamEngine::CStreamEngine(
 
     RtlZeroMemory(m_packets, sizeof(m_packets));
 
-    m_audioIsochronousEngine->StreamResetInternal(m_input, m_deviceIndex);
-    m_audioIsochronousEngine->StreamResetCurrentPacket(m_input, m_deviceIndex);
+    // The packet position of this stream's endpoint is reset when the stream registers its packets
+    // (RtPacketObject::SetRtPackets). Another stream may still be running on the endpoint here.
 
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_CIRCUIT, "this = %p, m_streamFormat = %p", this, m_streamFormat);
     TraceAcxDataFormat(TRACE_LEVEL_VERBOSE, m_streamFormat);

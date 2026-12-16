@@ -410,6 +410,12 @@ RtPacketObject::SetRtPackets(
     rtPacketInfo[deviceIndex].UsbChannel = channel;
     rtPacketInfo[deviceIndex].Channels = numOfChannelsPerDevice;
 
+    // The new owner starts from the first packet. This is done here, once the slot is claimed, and not
+    // when a stream is created, so that a stream created while another one holds the slot can't move
+    // the running stream's packet position.
+    ResetInternal(isInput, deviceIndex);
+    ResetCurrentPacket(isInput, deviceIndex);
+
     WdfWaitLockRelease(m_rtPacketLock);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit %!STATUS!", status);
