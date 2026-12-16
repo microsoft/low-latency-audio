@@ -3401,8 +3401,9 @@ AudioIsochronousEngine::StreamSetDataFormat(
         {
             status = STATUS_NOT_SUPPORTED;
         }
-        else
+        else if (isMatched)
         {
+            // The device already runs this format, so the running clients of this direction use it too.
             status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
         }
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
@@ -3415,7 +3416,14 @@ AudioIsochronousEngine::StreamSetDataFormat(
                 StopIsoStream();
             }
         }
-        status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+
+        // Switch the direction's packet format only now. Until the isochronous stream stopped, the mixing
+        // threads were copying the running clients' packets with the previous format.
+        status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
+        if (NT_SUCCESS(status))
+        {
+            status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+        }
 
         // Compare the formats the device has now with the previous ones. A change that failed before it
         // committed anything leaves both as they were. One that failed after committing, for example when
@@ -3437,8 +3445,12 @@ AudioIsochronousEngine::StreamSetDataFormat(
         // nothing copies until it restarts.
         m_rtPacketObject->Pause(inputChanged, outputChanged);
 
+        // If the formats couldn't be read, take the requesting direction as unchanged, which is what a failed
+        // activation leaves unless it failed after committing. Restoring its previous packet format is safe
+        // either way: a paused client only runs again if StreamRun finds its format is the device's.
+        const bool requestingDirectionChanged = NT_SUCCESS(formatStatus) && (isInput ? inputChanged : outputChanged);
         ACXDATAFORMAT previousDataFormat = isInput ? inputDataFormatBeforeChange : outputDataFormatBeforeChange;
-        if (!NT_SUCCESS(status) && (previousDataFormat != nullptr) && !(isInput ? inputChanged : outputChanged))
+        if (!NT_SUCCESS(status) && (previousDataFormat != nullptr) && !requestingDirectionChanged)
         {
             // The requesting direction keeps its previous format, so the clients running with it keep copying with it.
             NTSTATUS restoreStatus = m_rtPacketObject->SetDataFormat(isInput, previousDataFormat);
@@ -3579,6 +3591,15 @@ AudioIsochronousEngine::StreamRun(
     status = IsCurrentDataFormatLocked(isInput, dataFormat, isMatched, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
     IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
     IF_TRUE_ACTION_JUMP(!isMatched, status = STATUS_INVALID_DEVICE_STATE, Exit_BeforeWaitLockRelease);
+
+    // The client's format is the device's format, so make it this direction's packet format before the
+    // client's packets are copied again. A format change that failed while the client was paused may have
+    // left a different one.
+    if (m_rtPacketObject != nullptr)
+    {
+        status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
+        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
+    }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
     if ((m_startCounterAsio == 0) && (m_startCounterWdmAudio == 0))
