@@ -2323,7 +2323,8 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
         }
 
         //
-        // Reflect the overload detected in CompleteRequest() (DISPATCH_LEVEL).
+        // Overloads detected in CompleteRequest() (DISPATCH_LEVEL) are reported only to the ASIO client.
+        // There is no ASIO client in this path, so discard the flag here.
         //
         InterlockedExchange(&m_overloadDetected, FALSE); // clear only
 
@@ -2664,7 +2665,8 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
         ULONG pcDiffUs = static_cast<ULONG>(GetWakeUpDiffPCUs());
 
         //
-        // Reflect the overload detected in CompleteRequest() (DISPATCH_LEVEL).
+        // Overloads detected in CompleteRequest() (DISPATCH_LEVEL) are reported only to the ASIO client.
+        // There is no ASIO client in this path, so discard the flag here.
         //
         InterlockedExchange(&m_overloadDetected, FALSE); // clear only
 
