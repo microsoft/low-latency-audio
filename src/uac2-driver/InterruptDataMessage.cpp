@@ -228,6 +228,11 @@ void InterruptMessageWorkerThreadFunction(
                     }
                 }
             }
+            else
+            {
+                // An update bit was set that GetUpdated*Entity could not return; stop instead of spinning.
+                break;
+            }
         }
 
         while (deviceContext->UsbAudioConfiguration->IsMuteEntityUpdated())
@@ -246,6 +251,11 @@ void InterruptMessageWorkerThreadFunction(
                         }
                     }
                 }
+            }
+            else
+            {
+                // An update bit was set that GetUpdated*Entity could not return; stop instead of spinning.
+                break;
             }
         }
 
@@ -266,6 +276,11 @@ void InterruptMessageWorkerThreadFunction(
                     }
                 }
             }
+            else
+            {
+                // An update bit was set that GetUpdated*Entity could not return; stop instead of spinning.
+                break;
+            }
         }
 
         while (deviceContext->UsbAudioConfiguration->IsOutputConnectorEntityUpdated())
@@ -284,6 +299,11 @@ void InterruptMessageWorkerThreadFunction(
                         }
                     }
                 }
+            }
+            else
+            {
+                // An update bit was set that GetUpdated*Entity could not return; stop instead of spinning.
+                break;
             }
         }
     }

@@ -99,22 +99,21 @@ Return Value:
             RETURN_NTSTATUS_IF_FAILED(pinContext->AudioIsochronousEngine->GetStereoChannelName(true, pinContext->Channel, memory, channelName));
         }
         RtlInitUnicodeString(&retrievedName, channelName);
-        *Name = retrievedName;
+        // ACX owns Name->Buffer (MAX_PATH WCHARs), so copy into it instead of replacing it.
+        RETURN_NTSTATUS_IF_FAILED(RtlUnicodeStringCopy(Name, &retrievedName));
     }
     else
     {
         ULONG channel = pinContext->Channel + 1;
-        DECLARE_UNICODE_STRING_SIZE(retrievedName, UAC_MAX_CHANNEL_NAME_LENGTH);
 
         if (pinContext->NumOfChannelsPerDevice == 1)
         {
-            RETURN_NTSTATUS_IF_FAILED(RtlUnicodeStringPrintf(&retrievedName, L"Input %u", channel));
+            RETURN_NTSTATUS_IF_FAILED(RtlUnicodeStringPrintf(Name, L"Input %u", channel));
         }
         else
         {
-            RETURN_NTSTATUS_IF_FAILED(RtlUnicodeStringPrintf(&retrievedName, L"Input %u/%u", channel, channel + 1));
+            RETURN_NTSTATUS_IF_FAILED(RtlUnicodeStringPrintf(Name, L"Input %u/%u", channel, channel + 1));
         }
-        *Name = retrievedName;
     }
 
     // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_CIRCUIT, "%!FUNC! Exit");
