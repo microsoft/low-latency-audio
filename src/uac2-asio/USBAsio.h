@@ -42,7 +42,11 @@ Environment:
 #include <type_traits>
 
 // The IASIO overrides below use the ASIOInt32 type from ASIO SDK 2.3.5.
-// If this fails, put ASIO SDK 2.3.5 or later in src\uac2-asio\asio (see README.md there).
+// If either check fails, put ASIO SDK 2.3.5 or later in src\uac2-asio\asio (see README.md there).
+// Older SDKs, such as 2.3.3, don't define ASIOInt32, and their headers use these include guards.
+#if defined(__asiosys__) || defined(__ASIO_H)
+#error The USB ASIO driver requires Steinberg ASIO SDK 2.3.5 or later.
+#endif
 static_assert(std::is_same_v<ASIOInt32, std::int32_t>, "The USB ASIO driver requires Steinberg ASIO SDK 2.3.5 or later.");
 
 #define ASIO_THREAD_STATISTICS
