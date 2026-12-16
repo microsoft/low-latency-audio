@@ -67,7 +67,10 @@ class RtPacketObject
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
-    void Pause();
+    void Pause(
+        _In_ bool pauseInput,
+        _In_ bool pauseOutput
+    );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     NONPAGED_CODE_SEG

@@ -3416,11 +3416,23 @@ AudioIsochronousEngine::StreamSetDataFormat(
             }
         }
         status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+        bool inputChanged = false;
+        bool outputChanged = false;
         if (NT_SUCCESS(status))
         {
-            // The clients stay silent until they run again with the new format. The mixing threads that copy
-            // their packets stopped with the isochronous stream, so nothing copies until it restarts.
-            m_rtPacketObject->Pause();
+            status = GetCurrentDataFormat(true, inputDataFormatAfterChange);
+            if (NT_SUCCESS(status))
+            {
+                status = GetCurrentDataFormat(false, outputDataFormatAfterChange);
+            }
+            inputChanged = !NT_SUCCESS(status) || ((inputDataFormatBeforeChange != nullptr) && (inputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(inputDataFormatBeforeChange, inputDataFormatAfterChange));
+            outputChanged = !NT_SUCCESS(status) || ((outputDataFormatBeforeChange != nullptr) && (outputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(outputDataFormatBeforeChange, outputDataFormatAfterChange));
+
+            // The clients of a direction whose format changed stay silent until they run again with the new
+            // format, and are told about the change below. The clients of the other direction keep running.
+            // The mixing threads that copy their packets stopped with the isochronous stream, so nothing
+            // copies until it restarts.
+            m_rtPacketObject->Pause(inputChanged, outputChanged);
         }
         else
         {
@@ -3441,13 +3453,7 @@ AudioIsochronousEngine::StreamSetDataFormat(
         }
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
-        status = GetCurrentDataFormat(true, inputDataFormatAfterChange);
-        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
-
-        status = GetCurrentDataFormat(false, outputDataFormatAfterChange);
-        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
-
-        if ((m_renderCircuit != nullptr) && (outputDataFormatBeforeChange != nullptr) && (outputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(outputDataFormatBeforeChange, outputDataFormatAfterChange))
+        if ((m_renderCircuit != nullptr) && outputChanged)
         {
             for (ULONG renderDeviceIndex = 0; renderDeviceIndex < m_numOfOutputDevices; renderDeviceIndex++)
             {
@@ -3463,7 +3469,7 @@ AudioIsochronousEngine::StreamSetDataFormat(
                 }
             }
         }
-        if ((m_captureCircuit != nullptr) && (inputDataFormatBeforeChange != nullptr) && (inputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(inputDataFormatBeforeChange, inputDataFormatAfterChange))
+        if ((m_captureCircuit != nullptr) && inputChanged)
         {
             for (ULONG captureDeviceIndex = 0; captureDeviceIndex < m_numOfInputDevices; captureDeviceIndex++)
             {
