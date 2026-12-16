@@ -960,6 +960,12 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
     status = SetPipeInformation();
     RETURN_NTSTATUS_IF_FAILED_MSG(status, "SetPipeInformation failed");
 
+    // The transfer code divides by the block size of each direction it streams.
+    RETURN_NTSTATUS_IF_TRUE_ACTION(((m_inputInterfaceAndPipe.Pipe != nullptr) && (m_audioStreamPropertySet.InputProperty.BytesPerBlock == 0)) ||
+                                       ((m_outputInterfaceAndPipe.Pipe != nullptr) && (m_audioStreamPropertySet.OutputProperty.BytesPerBlock == 0)),
+                                   status = STATUS_INVALID_DEVICE_STATE,
+                                   status);
+
     SELECTED_INTERFACE_AND_PIPE * interfaceAndPipe[] = {
         &m_inputInterfaceAndPipe,
         &m_outputInterfaceAndPipe,
@@ -3248,21 +3254,28 @@ AudioIsochronousEngine::IsCurrentDataFormatLocked(
     status = ConvertAudioDataFormat(dataFormat, formatType, format);
     RETURN_NTSTATUS_IF_FAILED(status);
 
+    // The other direction keeps the bit depth nearest its current one, among its own alternate settings.
     if (isInput)
     {
         desiredBytesPerSampleIn = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
         desiredValidBitsPerSampleIn = AcxDataFormatGetValidBitsPerSample(dataFormat);
 
-        status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
-        RETURN_NTSTATUS_IF_FAILED(status);
+        if (m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
+        {
+            status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(false, formatType, format, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+            RETURN_NTSTATUS_IF_FAILED(status);
+        }
     }
     else
     {
         desiredBytesPerSampleOut = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
         desiredValidBitsPerSampleOut = AcxDataFormatGetValidBitsPerSample(dataFormat);
 
-        status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn);
-        RETURN_NTSTATUS_IF_FAILED(status);
+        if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
+        {
+            status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(true, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn);
+            RETURN_NTSTATUS_IF_FAILED(status);
+        }
     }
 
     if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface() && m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
@@ -3407,15 +3420,14 @@ AudioIsochronousEngine::StreamSetDataFormat(
             m_rtPacketObject->Pause();
         }
         status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
-        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
-        if (NT_SUCCESS(status))
+        // Restart the streams that were running, with the new settings, or with the previous
+        // ones if the change failed, so a refused format doesn't stop the other clients.
+        if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
         {
-            if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
-            {
-                StartIsoStream();
-            }
+            StartIsoStream();
         }
+        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
         status = GetCurrentDataFormat(true, inputDataFormatAfterChange);
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);

@@ -7155,6 +7155,15 @@ NTSTATUS USBAudioStreamInterfaceGroup::SelectAlternateInterface(
         }
     }
 
+    // No alternate setting of this direction carries the format. Keep the current settings, which
+    // still describe the interface that is selected, instead of clearing them.
+    if ((currentSettings.Channels == 0) && (isInput ? HasInputIsochronousInterface() : HasOutputIsochronousInterface()))
+    {
+        status = STATUS_NOT_SUPPORTED;
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DESCRIPTOR, "%!FUNC! no %s alternate setting has format type %u, format %u, %u bytes per sample, %u valid bits, %!STATUS!", isInput ? "input" : "output", desiredFormatType, desiredFormat, desiredBytesPerSample, desiredValidBitsPerSample, status);
+        return status;
+    }
+
     //
     // Even if iChannelNames is set, if the string descriptor is an internal device, iChannelNames is invalid.
     //
@@ -7302,6 +7311,7 @@ Return Value:
 
     // Set the desiredSampleRate for the device.
     RETURN_NTSTATUS_IF_FAILED(GetCurrentSampleFrequency(sampleRate));
+    const ULONG previousSampleRate = sampleRate;
 
     if (((sampleRate != desiredSampleRate) || (forceSetSampleRate)) && CanSetSampleFrequency())
     {
@@ -7319,11 +7329,30 @@ Return Value:
 #endif
     }
 
-    // Determines the input interface and alternate settings.
-    RETURN_NTSTATUS_IF_FAILED(SelectAlternateInterface(true, audioStreamPropertySet, desiredFormatType, desiredFormat, inputDesiredBytesPerSample, inputDesiredValidBitsPerSample));
-
-    // Determines the output interface and alternate settings.
-    RETURN_NTSTATUS_IF_FAILED(SelectAlternateInterface(false, audioStreamPropertySet, desiredFormatType, desiredFormat, outputDesiredBytesPerSample, outputDesiredValidBitsPerSample));
+    // Determines the input interface and alternate settings, then the output interface and alternate settings.
+    // If the output can't follow, the input keeps its previous settings, so the property set still describes the selected interfaces.
+    const AUDIO_PROPERTY    previousInputProperty = audioStreamPropertySet.InputProperty;
+    const FEEDBACK_PROPERTY previousFeedbackProperty = audioStreamPropertySet.FeedbackProperty;
+    status = SelectAlternateInterface(true, audioStreamPropertySet, desiredFormatType, desiredFormat, inputDesiredBytesPerSample, inputDesiredValidBitsPerSample);
+    if (NT_SUCCESS(status))
+    {
+        status = SelectAlternateInterface(false, audioStreamPropertySet, desiredFormatType, desiredFormat, outputDesiredBytesPerSample, outputDesiredValidBitsPerSample);
+        if (!NT_SUCCESS(status))
+        {
+            audioStreamPropertySet.InputProperty = previousInputProperty;
+            audioStreamPropertySet.FeedbackProperty = previousFeedbackProperty;
+        }
+    }
+    if (!NT_SUCCESS(status))
+    {
+        // The stream property set still has the previous sample rate, so put the device clock back.
+        if (sampleRate != previousSampleRate)
+        {
+            NTSTATUS restoreStatus = SetCurrentSampleFrequency(previousSampleRate);
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, " - restored the sample rate to %u after a failed change, %!STATUS!", previousSampleRate, restoreStatus);
+        }
+        RETURN_NTSTATUS_IF_FAILED(status);
+    }
 
     // Check if the sampleRate exceeds the upper limit
     ULONG calcMaxSampleRate = min(audioStreamPropertySet.InputProperty.CalcMaxSampleRate, audioStreamPropertySet.OutputProperty.CalcMaxSampleRate);
