@@ -7329,28 +7329,35 @@ Return Value:
 #endif
     }
 
-    // Determines the input interface and alternate settings, then the output interface and alternate settings.
-    // If the output can't follow, the input keeps its previous settings, so the property set still describes the selected interfaces.
+    // The selection and the bandwidth check below can fail after the property set was updated. On failure, the
+    // property set and the device clock go back to their previous values, which still describe the selected interfaces.
     const AUDIO_PROPERTY    previousInputProperty = audioStreamPropertySet.InputProperty;
+    const AUDIO_PROPERTY    previousOutputProperty = audioStreamPropertySet.OutputProperty;
     const FEEDBACK_PROPERTY previousFeedbackProperty = audioStreamPropertySet.FeedbackProperty;
-    status = SelectAlternateInterface(true, audioStreamPropertySet, desiredFormatType, desiredFormat, inputDesiredBytesPerSample, inputDesiredValidBitsPerSample);
-    if (NT_SUCCESS(status))
-    {
-        status = SelectAlternateInterface(false, audioStreamPropertySet, desiredFormatType, desiredFormat, outputDesiredBytesPerSample, outputDesiredValidBitsPerSample);
-        if (!NT_SUCCESS(status))
-        {
-            audioStreamPropertySet.InputProperty = previousInputProperty;
-            audioStreamPropertySet.FeedbackProperty = previousFeedbackProperty;
-        }
-    }
-    if (!NT_SUCCESS(status))
-    {
-        // The stream property set still has the previous sample rate, so put the device clock back.
+    const bool              previousIsDeviceAdaptive = audioStreamPropertySet.IsDeviceAdaptive;
+    const bool              previousIsDeviceSynchronous = audioStreamPropertySet.IsDeviceSynchronous;
+    auto                    restorePreviousSettings = [&]() {
+        audioStreamPropertySet.InputProperty = previousInputProperty;
+        audioStreamPropertySet.OutputProperty = previousOutputProperty;
+        audioStreamPropertySet.FeedbackProperty = previousFeedbackProperty;
+        audioStreamPropertySet.IsDeviceAdaptive = previousIsDeviceAdaptive;
+        audioStreamPropertySet.IsDeviceSynchronous = previousIsDeviceSynchronous;
         if (sampleRate != previousSampleRate)
         {
             NTSTATUS restoreStatus = SetCurrentSampleFrequency(previousSampleRate);
             TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, " - restored the sample rate to %u after a failed change, %!STATUS!", previousSampleRate, restoreStatus);
         }
+    };
+
+    // Determines the input interface and alternate settings, then the output interface and alternate settings.
+    status = SelectAlternateInterface(true, audioStreamPropertySet, desiredFormatType, desiredFormat, inputDesiredBytesPerSample, inputDesiredValidBitsPerSample);
+    if (NT_SUCCESS(status))
+    {
+        status = SelectAlternateInterface(false, audioStreamPropertySet, desiredFormatType, desiredFormat, outputDesiredBytesPerSample, outputDesiredValidBitsPerSample);
+    }
+    if (!NT_SUCCESS(status))
+    {
+        restorePreviousSettings();
         RETURN_NTSTATUS_IF_FAILED(status);
     }
 
@@ -7361,6 +7368,7 @@ Return Value:
         if (sampleRate > calcMaxSampleRate)
         {
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - The desired sampling rate %u Hz exceeds the calculated upper limit %u Hz", sampleRate, calcMaxSampleRate);
+            restorePreviousSettings();
             RETURN_NTSTATUS_IF_FAILED(STATUS_INVALID_PARAMETER);
         }
         // Rebuild the valid range of sample rates

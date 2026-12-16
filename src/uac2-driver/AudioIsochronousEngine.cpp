@@ -3415,11 +3415,23 @@ AudioIsochronousEngine::StreamSetDataFormat(
                 StopIsoStream();
             }
         }
-        if (m_rtPacketObject != nullptr)
+        status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+        if (NT_SUCCESS(status))
         {
+            // The clients stay silent until they run again with the new format. The mixing threads that copy
+            // their packets stopped with the isochronous stream, so nothing copies until it restarts.
             m_rtPacketObject->Pause();
         }
-        status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+        else
+        {
+            // The device keeps its previous format, so the clients running with it keep copying with it.
+            ACXDATAFORMAT previousDataFormat = isInput ? inputDataFormatBeforeChange : outputDataFormatBeforeChange;
+            if (previousDataFormat != nullptr)
+            {
+                NTSTATUS restoreStatus = m_rtPacketObject->SetDataFormat(isInput, previousDataFormat);
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, " - format change failed %!STATUS!, restored the previous packet format %!STATUS!", status, restoreStatus);
+            }
+        }
 
         // Restart the streams that were running, with the new settings, or with the previous
         // ones if the change failed, so a refused format doesn't stop the other clients.
