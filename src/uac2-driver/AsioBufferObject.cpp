@@ -481,6 +481,11 @@ bool AsioBufferObject::IsUserSpaceThreadOutputReady() const
     PAGED_CODE();
     ASSERT(m_recHeader != nullptr);
 
+    if (m_recHeader == nullptr)
+    {
+        return false;
+    }
+
     // Determines when a state change occurs through the user-mode ASIO driver.
     ULONG outputReady = InterlockedCompareExchange(&(m_recHeader->OutputReady), 0, 0);
 
@@ -502,6 +507,11 @@ ULONG AsioBufferObject::UpdateReadyPosition()
 {
     PAGED_CODE();
     ASSERT(m_recHeader != nullptr);
+
+    if (m_recHeader == nullptr)
+    {
+        return 0;
+    }
 
     //
     // m_recHeader->ReadyBuffers is incremented using InterlockedIncrement in the user-mode ASIO driver.

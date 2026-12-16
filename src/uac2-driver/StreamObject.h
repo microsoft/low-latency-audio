@@ -573,6 +573,7 @@ class StreamObject
     LONG   m_pendingRequestsRundown{FALSE};
 
     volatile ULONG m_streamStatus{toInt(StreamStatuses::NotStable)};
+    volatile LONG  m_overloadDetected{FALSE};
     bool           m_feedbackStable{false};
 
     LONG m_recoverActive{0};

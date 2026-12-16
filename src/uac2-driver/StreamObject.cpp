@@ -501,10 +501,7 @@ void StreamObject::CompleteRequest(
 
     if ((lastTimeUs != 0) && (timeDiffUs > thresholdUs))
     {
-        if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecHeaderRegistered())
-        {
-            m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
-        }
+        InterlockedExchange(&m_overloadDetected, TRUE);
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "process transfer %s: dropout detected. Elapsed time after previous DPC: %llu us, threshold %uus.", GetDirectionString(direction), timeDiffUs, thresholdUs);
         m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedElapsedTime, (ULONG)(timeDiffUs - thresholdUs));
     }
@@ -1760,6 +1757,10 @@ void StreamObject::MixingEngineThreadMain(
 
         if (!IsMixingEngineThreadReady())
         {
+            //
+            // Ignore overloads detected in the DPC before the mixing engine thread is ready.
+            //
+            InterlockedExchange(&m_overloadDetected, FALSE);
             continue;
         }
 
@@ -1805,6 +1806,17 @@ void StreamObject::MixingEngineThreadMain(
                 m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedInDPC, (ULONG)(inElapsedTimeAfterDpc - thresholdUs));
             }
         }
+
+        //
+        // Reflect the overload detected in CompleteRequest() (DISPATCH_LEVEL).
+        //
+        const bool overloadDetectedInDpc = (InterlockedExchange(&m_overloadDetected, FALSE) != FALSE);
+
+        if (overloadDetectedInDpc && (m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecHeaderRegistered())
+        {
+            m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
+        }
+
         m_audioIsochronousEngine->ReleaseAsioWaitLock();
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control
