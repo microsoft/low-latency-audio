@@ -420,8 +420,9 @@ RtPacketObject::SetRtPackets(
 _Use_decl_annotations_
 PAGED_CODE_SEG
 void RtPacketObject::UnsetRtPackets(
-    bool  isInput,
-    ULONG deviceIndex
+    bool    isInput,
+    ULONG   deviceIndex,
+    PVOID * rtPackets
 )
 {
     RT_PACKET_INFO * rtPacketInfo = nullptr;
@@ -442,10 +443,15 @@ void RtPacketObject::UnsetRtPackets(
 
     if (deviceIndex < numOfDevices)
     {
+        // Clear the slot only if it holds this stream's packets. A stream whose registration failed,
+        // because another stream already holds the slot, must not detach that stream's packets.
         WdfWaitLockAcquire(m_rtPacketLock, nullptr);
-        rtPacketInfo[deviceIndex].RtPackets = nullptr;
-        rtPacketInfo[deviceIndex].RtPacketsCount = 0;
-        rtPacketInfo[deviceIndex].RtPacketSize = 0;
+        if (rtPacketInfo[deviceIndex].RtPackets == rtPackets)
+        {
+            rtPacketInfo[deviceIndex].RtPackets = nullptr;
+            rtPacketInfo[deviceIndex].RtPacketsCount = 0;
+            rtPacketInfo[deviceIndex].RtPacketSize = 0;
+        }
         WdfWaitLockRelease(m_rtPacketLock);
     }
 }

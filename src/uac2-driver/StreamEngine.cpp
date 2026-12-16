@@ -247,7 +247,7 @@ VOID CStreamEngine::FreeRtPackets(
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry");
 
-    m_audioIsochronousEngine->StreamUnsetRtPackets(m_input, m_deviceIndex);
+    m_audioIsochronousEngine->StreamUnsetRtPackets(m_input, m_deviceIndex, m_packetTopAddresses);
 
     for (i = 0; i < PacketCount; ++i)
     {

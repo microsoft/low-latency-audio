@@ -3599,8 +3599,9 @@ AudioIsochronousEngine::StreamSetRtPackets(
 PAGED_CODE_SEG
 _Use_decl_annotations_
 void AudioIsochronousEngine::StreamUnsetRtPackets(
-    bool  isInput,
-    ULONG deviceIndex
+    bool    isInput,
+    ULONG   deviceIndex,
+    PVOID * packets
 )
 {
     PAGED_CODE();
@@ -3610,7 +3611,7 @@ void AudioIsochronousEngine::StreamUnsetRtPackets(
 
     if (m_rtPacketObject != nullptr)
     {
-        m_rtPacketObject->UnsetRtPackets(isInput, deviceIndex);
+        m_rtPacketObject->UnsetRtPackets(isInput, deviceIndex, packets);
     }
 
     ReleaseStreamWaitLock();

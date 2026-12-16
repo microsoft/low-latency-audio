@@ -479,8 +479,9 @@ class AudioIsochronousEngine
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     void StreamUnsetRtPackets(
-        _In_ bool  isInput,
-        _In_ ULONG deviceIndex
+        _In_ bool    isInput,
+        _In_ ULONG   deviceIndex,
+        _In_ PVOID * packets
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
