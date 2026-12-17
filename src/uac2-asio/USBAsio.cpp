@@ -337,7 +337,7 @@ void CUSBAsio::getDriverName(char * name)
     strcpy_s(name, DRIVER_NAME_LENGTH, DRIVER_NAME_8b);
 }
 
-long CUSBAsio::getDriverVersion()
+ASIOInt32 CUSBAsio::getDriverVersion()
 {
     info_print_(_T("getDriverVersion\n"));
     return 0x00010000L;
@@ -440,7 +440,7 @@ ASIOError CUSBAsio::stop()
 }
 
 _Use_decl_annotations_
-ASIOError CUSBAsio::getChannels(long * numInputChannels, long * numOutputChannels)
+ASIOError CUSBAsio::getChannels(ASIOInt32 * numInputChannels, ASIOInt32 * numOutputChannels)
 {
     info_print_(_T("getChannels\n"));
     if (m_usbDeviceHandle == INVALID_HANDLE_VALUE || m_inputLatency == 0 || m_outputLatency == 0)
@@ -464,7 +464,7 @@ ASIOError CUSBAsio::getChannels(long * numInputChannels, long * numOutputChannel
 }
 
 _Use_decl_annotations_
-ASIOError CUSBAsio::getLatencies(long * inputLatency, long * outputLatency)
+ASIOError CUSBAsio::getLatencies(ASIOInt32 * inputLatency, ASIOInt32 * outputLatency)
 {
     info_print_(_T("getLatencies\n"));
 
@@ -494,7 +494,7 @@ ASIOError CUSBAsio::getLatencies(long * inputLatency, long * outputLatency)
 }
 
 _Use_decl_annotations_
-ASIOError CUSBAsio::getBufferSize(long * minSize, long * maxSize, long * preferredSize, long * granularity)
+ASIOError CUSBAsio::getBufferSize(ASIOInt32 * minSize, ASIOInt32 * maxSize, ASIOInt32 * preferredSize, ASIOInt32 * granularity)
 {
     info_print_(_T("getBufferSize\n"));
 
@@ -654,7 +654,7 @@ ASIOError CUSBAsio::setSampleRate(ASIOSampleRate sampleRate)
 }
 
 _Use_decl_annotations_
-ASIOError CUSBAsio::getClockSources(ASIOClockSource * clocks, long * numSources)
+ASIOError CUSBAsio::getClockSources(ASIOClockSource * clocks, ASIOInt32 * numSources)
 {
     verbose_print_(_T("getClockSources\n"));
 
@@ -717,7 +717,7 @@ ASIOError CUSBAsio::getClockSources(ASIOClockSource * clocks, long * numSources)
 }
 
 _Use_decl_annotations_
-ASIOError CUSBAsio::setClockSource(long index)
+ASIOError CUSBAsio::setClockSource(ASIOInt32 index)
 {
     info_print_(_T("setClockSource\n"));
     BOOL result = FALSE;
@@ -861,7 +861,7 @@ ASIOError CUSBAsio::getChannelInfo(ASIOChannelInfo * info)
 }
 
 _Use_decl_annotations_
-ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, long numChannels, long bufferSize, ASIOCallbacks * callbacks)
+ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, ASIOInt32 numChannels, ASIOInt32 bufferSize, ASIOCallbacks * callbacks)
 {
     info_print_(_T("createBuffers\n"));
     ASIOBufferInfo * info = bufferInfos;
@@ -1252,7 +1252,7 @@ ASIOError CUSBAsio::controlPanel()
 }
 
 _Use_decl_annotations_
-ASIOError CUSBAsio::future(long selector, void * option) // !!! check properties
+ASIOError CUSBAsio::future(ASIOInt32 selector, void * option) // !!! check properties
 {
     switch (selector)
     {
