@@ -9551,6 +9551,7 @@ USBAudioConfiguration::GetDescriptor(
         {
             return status;
         }
+        RtlZeroMemory(descriptor, length);
         UsbBuildGetDescriptorRequest(
             urb,                                                    // Points to the URB to be formatted
             (USHORT)sizeof(struct _URB_CONTROL_DESCRIPTOR_REQUEST), // Size of the URB.
@@ -9589,8 +9590,22 @@ USBAudioConfiguration::GetDescriptor(
             else
             {
                 PUSB_COMMON_DESCRIPTOR commonDesc = (PUSB_COMMON_DESCRIPTOR)descriptor;
+                const ULONG            transferredLength = urb->UrbControlDescriptorRequest.TransferBufferLength;
+
+                if ((transferredLength < sizeof(USB_COMMON_DESCRIPTOR)) || (commonDesc->bDescriptorType != urbDescriptorType))
+                {
+                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DESCRIPTOR, "Invalid descriptor response, type %u, index %u, transferred %u bytes, bDescriptorType %u", urbDescriptorType, index, transferredLength, commonDesc->bDescriptorType);
+                    status = STATUS_DEVICE_DATA_ERROR;
+                    break;
+                }
                 if (commonDesc->bLength <= length)
                 {
+                    if (commonDesc->bLength > transferredLength)
+                    {
+                        // Only use the bytes the device actually sent.
+                        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, "Descriptor bLength %u is longer than the %u bytes transferred.", commonDesc->bLength, transferredLength);
+                        commonDesc->bLength = (UCHAR)transferredLength;
+                    }
                     // Success.
                     break;
                 }
@@ -9672,19 +9687,25 @@ USBAudioConfiguration::GetStringDescriptor(
     }
     descriptor = static_cast<PUSB_STRING_DESCRIPTOR>(data);
 
-    ULONG languages = (descriptor->bLength - 2) / sizeof(WCHAR);
+    //
+    // String descriptor zero lists the supported LANGIDs. If it lists none, keep the requested languageId.
+    //
+    if (descriptor->bLength >= 4)
+    {
+        ULONG languages = (descriptor->bLength - 2) / sizeof(WCHAR);
 
-    ULONG i;
-    for (i = 0; i < languages; ++i)
-    {
-        if (descriptor->bString[i] == languageId)
+        ULONG i;
+        for (i = 0; i < languages; ++i)
         {
-            break;
+            if (descriptor->bString[i] == languageId)
+            {
+                break;
+            }
         }
-    }
-    if (i == languages)
-    {
-        languageId = descriptor->bString[0];
+        if (i == languages)
+        {
+            languageId = descriptor->bString[0];
+        }
     }
 
     WdfObjectDelete(descriptorMemory);
