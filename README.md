@@ -10,6 +10,8 @@ This project is open source to enable community participation, and to encourage 
 
 The projects in this repo require the Steinberg ASIO SDK to compile. Use of the source here does not grant any license for the Steinberg ASIO SDK. All contributors to the project, and anyone compiling from source, is required to have an agreement with Steinberg and obtain the ASIO SDK directly from them. 
 
+Use ASIO SDK 2.3.5 or later. The ASIO driver won't build with older versions of the SDK.
+
 In the case that asio SDK files are (incorrectly) included in a pull request or other location in this repo, they are excluded from the MIT license that governs this repo. Nothing in this repo shall be construed as impacting or modifying the Steinberg license agreement for the ASIO SDK.
 
 ASIO is a trademark and software of Steinberg Media Technologies GmbH.
