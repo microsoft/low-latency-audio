@@ -960,6 +960,12 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
     status = SetPipeInformation();
     RETURN_NTSTATUS_IF_FAILED_MSG(status, "SetPipeInformation failed");
 
+    // The transfer code divides by the block size of each direction it streams.
+    RETURN_NTSTATUS_IF_TRUE_ACTION(((m_inputInterfaceAndPipe.Pipe != nullptr) && (m_audioStreamPropertySet.InputProperty.BytesPerBlock == 0)) ||
+                                       ((m_outputInterfaceAndPipe.Pipe != nullptr) && (m_audioStreamPropertySet.OutputProperty.BytesPerBlock == 0)),
+                                   status = STATUS_INVALID_DEVICE_STATE,
+                                   status);
+
     SELECTED_INTERFACE_AND_PIPE * interfaceAndPipe[] = {
         &m_inputInterfaceAndPipe,
         &m_outputInterfaceAndPipe,
@@ -3248,21 +3254,28 @@ AudioIsochronousEngine::IsCurrentDataFormatLocked(
     status = ConvertAudioDataFormat(dataFormat, formatType, format);
     RETURN_NTSTATUS_IF_FAILED(status);
 
+    // The other direction keeps the bit depth nearest its current one, among its own alternate settings.
     if (isInput)
     {
         desiredBytesPerSampleIn = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
         desiredValidBitsPerSampleIn = AcxDataFormatGetValidBitsPerSample(dataFormat);
 
-        status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
-        RETURN_NTSTATUS_IF_FAILED(status);
+        if (m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
+        {
+            status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(false, formatType, format, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+            RETURN_NTSTATUS_IF_FAILED(status);
+        }
     }
     else
     {
         desiredBytesPerSampleOut = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
         desiredValidBitsPerSampleOut = AcxDataFormatGetValidBitsPerSample(dataFormat);
 
-        status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn);
-        RETURN_NTSTATUS_IF_FAILED(status);
+        if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
+        {
+            status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(true, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn);
+            RETURN_NTSTATUS_IF_FAILED(status);
+        }
     }
 
     if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface() && m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
@@ -3388,8 +3401,9 @@ AudioIsochronousEngine::StreamSetDataFormat(
         {
             status = STATUS_NOT_SUPPORTED;
         }
-        else
+        else if (isMatched)
         {
+            // The device already runs this format, so the running clients of this direction use it too.
             status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
         }
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
@@ -3402,28 +3416,60 @@ AudioIsochronousEngine::StreamSetDataFormat(
                 StopIsoStream();
             }
         }
-        if (m_rtPacketObject != nullptr)
-        {
-            m_rtPacketObject->Pause();
-        }
-        status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
-        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
+        // Switch the direction's packet format only now. Until the isochronous stream stopped, the mixing
+        // threads were copying the running clients' packets with the previous format.
+        status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
         if (NT_SUCCESS(status))
         {
-            if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
-            {
-                StartIsoStream();
-            }
+            status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
         }
 
-        status = GetCurrentDataFormat(true, inputDataFormatAfterChange);
+        // Compare the formats the device has now with the previous ones. A change that failed before it
+        // committed anything leaves both as they were. One that failed after committing, for example when
+        // an alternate setting can't be selected, can leave a direction changed.
+        NTSTATUS formatStatus = GetCurrentDataFormat(true, inputDataFormatAfterChange);
+        if (NT_SUCCESS(formatStatus))
+        {
+            formatStatus = GetCurrentDataFormat(false, outputDataFormatAfterChange);
+        }
+        auto isChanged = [](ACXDATAFORMAT before, ACXDATAFORMAT after) -> bool {
+            return (before != nullptr) && (after != nullptr) && !AcxDataFormatIsEqual(before, after);
+        };
+        const bool inputChanged = !NT_SUCCESS(formatStatus) || isChanged(inputDataFormatBeforeChange, inputDataFormatAfterChange);
+        const bool outputChanged = !NT_SUCCESS(formatStatus) || isChanged(outputDataFormatBeforeChange, outputDataFormatAfterChange);
+
+        // The clients of a direction whose format changed stay silent until they run again with the new
+        // format. If the change succeeded, they're told about it below. The clients of the other direction
+        // keep running. The mixing threads that copy their packets stopped with the isochronous stream, so
+        // nothing copies until it restarts.
+        m_rtPacketObject->Pause(inputChanged, outputChanged);
+
+        // If the formats couldn't be read, take the requesting direction as unchanged, which is what a failed
+        // activation leaves unless it failed after committing. Restoring its previous packet format is safe
+        // either way: a paused client only runs again if StreamRun finds its format is the device's.
+        const bool requestingDirectionChanged = NT_SUCCESS(formatStatus) && (isInput ? inputChanged : outputChanged);
+        ACXDATAFORMAT previousDataFormat = isInput ? inputDataFormatBeforeChange : outputDataFormatBeforeChange;
+        if (!NT_SUCCESS(status) && (previousDataFormat != nullptr) && !requestingDirectionChanged)
+        {
+            // The requesting direction keeps its previous format, so the clients running with it keep copying with it.
+            NTSTATUS restoreStatus = m_rtPacketObject->SetDataFormat(isInput, previousDataFormat);
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, " - format change failed %!STATUS!, restored the previous packet format %!STATUS!", status, restoreStatus);
+        }
+        if (NT_SUCCESS(status))
+        {
+            status = formatStatus;
+        }
+
+        // Restart the streams that were running, with the new settings, or with the previous
+        // ones if the change failed, so a refused format doesn't stop the other clients.
+        if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
+        {
+            StartIsoStream();
+        }
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
-        status = GetCurrentDataFormat(false, outputDataFormatAfterChange);
-        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
-
-        if ((m_renderCircuit != nullptr) && (outputDataFormatBeforeChange != nullptr) && (outputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(outputDataFormatBeforeChange, outputDataFormatAfterChange))
+        if ((m_renderCircuit != nullptr) && outputChanged)
         {
             for (ULONG renderDeviceIndex = 0; renderDeviceIndex < m_numOfOutputDevices; renderDeviceIndex++)
             {
@@ -3439,7 +3485,7 @@ AudioIsochronousEngine::StreamSetDataFormat(
                 }
             }
         }
-        if ((m_captureCircuit != nullptr) && (inputDataFormatBeforeChange != nullptr) && (inputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(inputDataFormatBeforeChange, inputDataFormatAfterChange))
+        if ((m_captureCircuit != nullptr) && inputChanged)
         {
             for (ULONG captureDeviceIndex = 0; captureDeviceIndex < m_numOfInputDevices; captureDeviceIndex++)
             {
@@ -3545,6 +3591,15 @@ AudioIsochronousEngine::StreamRun(
     status = IsCurrentDataFormatLocked(isInput, dataFormat, isMatched, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
     IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
     IF_TRUE_ACTION_JUMP(!isMatched, status = STATUS_INVALID_DEVICE_STATE, Exit_BeforeWaitLockRelease);
+
+    // The client's format is the device's format, so make it this direction's packet format before the
+    // client's packets are copied again. A format change that failed while the client was paused may have
+    // left a different one.
+    if (m_rtPacketObject != nullptr)
+    {
+        status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
+        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
+    }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
     if ((m_startCounterAsio == 0) && (m_startCounterWdmAudio == 0))
