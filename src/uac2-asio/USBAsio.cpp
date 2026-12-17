@@ -1908,6 +1908,11 @@ unsigned int __stdcall CUSBAsio::AsioResetThread(void * param)
 void CUSBAsio::ThreadStart()
 {
     ResetEvent(m_stopEvent);
+    // A notification the kernel driver sent after the previous worker stopped belongs to the old session.
+    if (m_notificationEvent != nullptr)
+    {
+        ResetEvent(m_notificationEvent);
+    }
     auto beginThreadResult = _beginthreadex(nullptr, 0, WorkerThread, this, 0, nullptr);
     m_workerThread = (HANDLE)beginThreadResult;
     if ((beginThreadResult > 0) && (m_threadPriority == -2))
@@ -1947,6 +1952,17 @@ void CUSBAsio::ThreadStop()
         }
     }
     m_workerThread = nullptr;
+}
+
+// One buffer period in whole milliseconds, never less than 1 ms.
+DWORD CUSBAsio::GetBlockPeriodMs() const
+{
+    if ((m_blockFrames <= 0) || (m_audioProperty.SampleRate == 0))
+    {
+        return 1;
+    }
+    ULONGLONG periodMs = (ULONGLONG)m_blockFrames * 1000 / m_audioProperty.SampleRate;
+    return (periodMs == 0) ? 1 : (DWORD)periodMs;
 }
 
 _Use_decl_annotations_
@@ -1998,7 +2014,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
 
     self->BufferSwitch();
 
-    Sleep(self->m_blockFrames / 1000 / self->m_audioProperty.SampleRate);
+    Sleep(self->GetBlockPeriodMs());
 
     self->BufferSwitch();
 
@@ -2156,7 +2172,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
                 error_print_(_T("cur  hdr PC%7u PB%7u RC%7u RB%7u\n"), recHdr->PlayCurrentPosition, recHdr->PlayBufferPosition, recHdr->RecCurrentPosition, recHdr->RecBufferPosition);
                 self->m_isRequireAsioReset = true;
                 setAsioResetEvent = true;
-                timeout = self->m_blockFrames / 1000 / self->m_audioProperty.SampleRate;
+                timeout = self->GetBlockPeriodMs();
             }
             self->BufferSwitch();
             break;
