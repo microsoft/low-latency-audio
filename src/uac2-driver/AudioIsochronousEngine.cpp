@@ -848,7 +848,11 @@ AudioIsochronousEngine::SetPipeInformation()
                         m_feedbackInterfaceAndPipe.UsbInterface = m_outputInterfaceAndPipe.UsbInterface;
                         m_feedbackInterfaceAndPipe.SelectedAlternateSetting = m_outputInterfaceAndPipe.SelectedAlternateSetting;
                         m_feedbackInterfaceAndPipe.NumberConfiguredPipes = m_outputInterfaceAndPipe.NumberConfiguredPipes;
-                        m_feedbackInterfaceAndPipe.MaximumTransferSize = m_outputInterfaceAndPipe.MaximumTransferSize;
+                        // The feedback buffer is allocated from the feedback endpoint's packet size (see ContiguousMemory::Allocate),
+                        // so its transfer size must not be taken over from the output pipe. With high-bandwidth output endpoints
+                        // (wMaxPacketSize > 1024) the output size exceeds the feedback buffer and the MDL built over it would
+                        // describe memory beyond the allocation.
+                        m_feedbackInterfaceAndPipe.MaximumTransferSize = pipeInfo.MaximumPacketSize * UAC_MAX_CLASSIC_FRAMES_PER_IRP * m_deviceContext->FramesPerMs;
                         m_feedbackInterfaceAndPipe.Pipe = pipe;
                         m_feedbackInterfaceAndPipe.PipeInfo = pipeInfo;
                         PPIPE_CONTEXT pipeContext = GetPipeContext(pipe);
