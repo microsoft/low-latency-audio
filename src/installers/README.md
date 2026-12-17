@@ -83,7 +83,7 @@ cd build
 | `Clean` | Deletes the staging folder and the output of every project the script builds |
 | `Driver` | Builds the driver. Needs the Windows Driver Kit. |
 | `DriverCab` | Puts each platform's driver into a .cab to submit for attestation signing |
-| `Asio` | Builds the ASIO driver for x64, and for Arm64EC, which produces the Arm64X DLL. Needs the Steinberg ASIO SDK in `src\uac2-asio\asio`. |
+| `Asio` | Builds the ASIO driver for x64, and for Arm64EC, which produces the Arm64X DLL. Needs Steinberg ASIO SDK 2.3.5 or later in `src\uac2-asio\asio`. |
 | `Apps` | Builds the ASIO control panel and the Driver Selector |
 | `Stage` | Copies everything into `build\staging\installer\<platform>` and checks it |
 | `Setup` | Downloads the two runtime installers if needed, then builds the custom actions, the .msi and the bundle |
