@@ -1157,6 +1157,16 @@ NTSTATUS AudioIsochronousEngine::StartTransfer(
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "num packets = %u, Classic frames per irp = %u, frames per ms = %u", numIsoPackets, m_audioStreamPropertySet.ClassicFramesPerIrp, m_deviceContext->FramesPerMs);
 
+    // The data buffer MDL is built over maxXferSize bytes, so it must never exceed the memory allocated for this
+    // direction. If the pipe and packet sizes are inconsistent, fail the stream start instead of describing memory
+    // past the end of the buffer.
+    if (maxXferSize > m_contiguousMemory->GetSize(direction))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "maxXferSize %u exceeds buffer size %u (direction %u), stream start rejected", maxXferSize, m_contiguousMemory->GetSize(direction), static_cast<ULONG>(direction));
+        status = STATUS_INVALID_BUFFER_SIZE;
+        goto StartTransfer_Exit;
+    }
+
     TransferObject * transferObject = streamObject->GetTransferObject(index, direction);
     IF_TRUE_ACTION_JUMP(transferObject != nullptr, status = STATUS_INVALID_DEVICE_STATE, StartTransfer_Exit);
 
