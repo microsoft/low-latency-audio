@@ -51,6 +51,10 @@ AddReg=USBAudio2-ACX_AddReg
 ; By default, USBDevice class uses iProduct descriptor to name the device
 ; Uncomment for this device to use %USBAudio2-ACX.DeviceDesc%
 ;HKR,,FriendlyName,,%USBAudio2-ACX.DeviceDesc%
+; Idle power-down (USB selective suspend) is off by default, as with the in-box
+; USB Audio 2.0 class driver. Some devices drop off the bus when they resume.
+; Users can turn it on under Power Management in Device Manager.
+HKR,WDF,WdfDefaultIdleInWorkingState,0x00010001,0
 
 ;-------------- Service installation
 [USBAudio2-ACX_Device.NT.Services]

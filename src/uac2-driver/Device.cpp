@@ -958,8 +958,20 @@ Codec_SetPowerPolicy(
     }
     else
     {
-        idleSettings.Enabled = WdfTrue;
-        TraceEvents(TRACE_LEVEL_VERBOSE, FLAG_POWER, " - WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS::Enable WdfTrue");
+        //
+        // Idle power-down is off unless the user or OEM turns it on, as with the
+        // in-box USB Audio 2.0 class driver. Some devices drop off the bus when
+        // they are resumed from selective suspend.
+        //
+        // With WdfUseDefault and IdleAllowUserControl, the framework takes the
+        // default from WdfDefaultIdleInWorkingState, which the INF sets to 0, and
+        // then applies the user's saved Device Manager choice. WdfTrue would
+        // ignore both, so the user's choice would be lost on the next start.
+        //
+        idleSettings.Enabled = WdfUseDefault;
+        idleSettings.UserControlOfIdleSettings = IdleAllowUserControl;
+        TraceEvents(TRACE_LEVEL_VERBOSE, FLAG_POWER, " - WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS::Enable WdfUseDefault");
+        TraceEvents(TRACE_LEVEL_VERBOSE, FLAG_POWER, " - IdleAllowUserControl");
     }
 
     RETURN_NTSTATUS_IF_FAILED(WdfDeviceAssignS0IdleSettings(device, &idleSettings));
