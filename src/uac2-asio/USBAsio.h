@@ -38,6 +38,17 @@ Environment:
 #include "iasiodrv.h"
 #include "UAC_User.h"
 
+#include <cstdint>
+#include <type_traits>
+
+// The IASIO overrides below use the ASIOInt32 type from ASIO SDK 2.3.5.
+// If either check fails, put ASIO SDK 2.3.5 or later in src\uac2-asio\asio (see README.md there).
+// Older SDKs, such as 2.3.3, don't define ASIOInt32, and their headers use these include guards.
+#if defined(__asiosys__) || defined(__ASIO_H)
+#error The USB ASIO driver requires Steinberg ASIO SDK 2.3.5 or later.
+#endif
+static_assert(std::is_same_v<ASIOInt32, std::int32_t>, "The USB ASIO driver requires Steinberg ASIO SDK 2.3.5 or later.");
+
 #define ASIO_THREAD_STATISTICS
 
 #define ERROR_MESSAGE_LENGTH      128
@@ -88,7 +99,7 @@ class CUSBAsio : public IASIO, public CUnknown
         _Out_writes_z_(32) char * name
     ); // max 32 bytes incl. terminating zero
 
-    long getDriverVersion();
+    ASIOInt32 getDriverVersion();
     void getErrorMessage(
         _Out_writes_bytes_(128) char * errorMessage
     ); // max 128 bytes incl.
@@ -97,18 +108,18 @@ class CUSBAsio : public IASIO, public CUnknown
     ASIOError stop();
 
     ASIOError getChannels(
-        _Out_ long * numInputChannels,
-        _Out_ long * numOutpuChannels
+        _Out_ ASIOInt32 * numInputChannels,
+        _Out_ ASIOInt32 * numOutpuChannels
     );
     ASIOError getLatencies(
-        _Out_ long * inputLatency,
-        _Out_ long * outputLatency
+        _Out_ ASIOInt32 * inputLatency,
+        _Out_ ASIOInt32 * outputLatency
     );
     ASIOError getBufferSize(
-        _Out_ long * minSize,
-        _Out_ long * maxSize,
-        _Out_ long * rreferredSize,
-        _Out_ long * granularity
+        _Out_ ASIOInt32 * minSize,
+        _Out_ ASIOInt32 * maxSize,
+        _Out_ ASIOInt32 * rreferredSize,
+        _Out_ ASIOInt32 * granularity
     );
     ASIOError canSampleRate(
         _In_ ASIOSampleRate sampleRate
@@ -121,10 +132,10 @@ class CUSBAsio : public IASIO, public CUnknown
     );
     ASIOError getClockSources(
         _Out_writes_(*numSources) ASIOClockSource * clocks,
-        _Out_ long *                                numSources
+        _Out_ ASIOInt32 *                           numSources
     );
     ASIOError setClockSource(
-        _In_ long index
+        _In_ ASIOInt32 index
     );
     ASIOError getSamplePosition(
         _Out_ ASIOSamples *   samplePosition,
@@ -135,14 +146,14 @@ class CUSBAsio : public IASIO, public CUnknown
     );
     ASIOError createBuffers(
         _Inout_updates_(numChannels) ASIOBufferInfo * bufferInfos,
-        _In_ long                                     numChannels,
-        _In_ long                                     bufferSize,
+        _In_ ASIOInt32                                numChannels,
+        _In_ ASIOInt32                                bufferSize,
         _In_ ASIOCallbacks *                          callbacks
     );
     ASIOError disposeBuffers();
     ASIOError controlPanel();
     ASIOError future(
-        _In_ long      selector,
+        _In_ ASIOInt32 selector,
         _Inout_ void * option
     );
     ASIOError outputReady();
