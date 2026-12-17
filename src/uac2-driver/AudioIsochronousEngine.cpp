@@ -623,8 +623,16 @@ void AudioIsochronousEngine::BuildChannelMap()
 {
     PAGED_CODE();
 
-    m_audioStreamPropertySet.AudioProperty.InputAsioChannels = m_audioStreamPropertySet.InputProperty.UsbChannels;
-    m_audioStreamPropertySet.AudioProperty.OutputAsioChannels = m_audioStreamPropertySet.OutputProperty.UsbChannels;
+    //
+    // bNrChannels comes from the device and can be up to 255, but the channel-name arrays hold UAC_MAX_ASIO_CHANNEL entries.
+    //
+    m_audioStreamPropertySet.AudioProperty.InputAsioChannels = min(m_audioStreamPropertySet.InputProperty.UsbChannels, (ULONG)UAC_MAX_ASIO_CHANNEL);
+    m_audioStreamPropertySet.AudioProperty.OutputAsioChannels = min(m_audioStreamPropertySet.OutputProperty.UsbChannels, (ULONG)UAC_MAX_ASIO_CHANNEL);
+
+    if ((m_audioStreamPropertySet.InputProperty.UsbChannels > UAC_MAX_ASIO_CHANNEL) || (m_audioStreamPropertySet.OutputProperty.UsbChannels > UAC_MAX_ASIO_CHANNEL))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "USB channels (in %u, out %u) exceed the ASIO channel limit %u; ASIO channels are limited to %u.", m_audioStreamPropertySet.InputProperty.UsbChannels, m_audioStreamPropertySet.OutputProperty.UsbChannels, UAC_MAX_ASIO_CHANNEL, UAC_MAX_ASIO_CHANNEL);
+    }
 
     for (ULONG asioInChannel = 0; asioInChannel < m_audioStreamPropertySet.AudioProperty.InputAsioChannels; asioInChannel++)
     {
