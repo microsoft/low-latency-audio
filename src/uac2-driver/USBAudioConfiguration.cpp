@@ -7657,6 +7657,21 @@ USBAudioStreamInterfaceGroup::GetStreamChannelInfo(
         }
         volumeUnitID = muteUnitID = USBAudioConfiguration::InvalidID;
     }
+    else
+    {
+        //
+        // Some devices report fewer channels in the terminal than the
+        // AS interface carries. The AS interface's bNrChannels is the
+        // number of channels in the data stream, so use the larger count
+        // and give every channel an endpoint.
+        //
+        const ULONG usbChannels = isInput ? audioStreamPropertySet.InputProperty.UsbChannels : audioStreamPropertySet.OutputProperty.UsbChannels;
+        if (numOfChannels < usbChannels)
+        {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, "The terminal reports %u channels, but the AS interface carries %u. Using %u. terminal link 0x%02x", numOfChannels, usbChannels, usbChannels, terminalLink);
+            numOfChannels = static_cast<UCHAR>(usbChannels);
+        }
+    }
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - %!bool! %u channels, terminal type 0x%x, volumeUnitID 0x%02x, muteUnitID 0x%02x", isInput, numOfChannels, terminalType, volumeUnitID, muteUnitID);
 
     return status;
@@ -7817,30 +7832,48 @@ USBAudioStreamInterfaceGroup::GetInformationForHostPin(
 
     NTSTATUS status = m_usbAudioControlInterface->GetInformationForHostPin(m_deviceContext, unitID, numOfChannels);
 
-    if (numOfChannels == 0)
+    //
+    // Find the AS interface linked to this terminal. Its bNrChannels is the
+    // number of channels in the data stream, so use it when the topology
+    // reports no channels or fewer channels than the stream carries.
+    //
+    UCHAR streamChannels = 0;
+    bool  foundStreamChannels = false;
+    for (auto usbAudioInterfaceInfo : m_usbAudioStreamInterfaceInfo)
     {
-        status = STATUS_UNSUCCESSFUL;
-        for (auto usbAudioInterfaceInfo : m_usbAudioStreamInterfaceInfo)
+        if (usbAudioInterfaceInfo != nullptr)
         {
-            if (usbAudioInterfaceInfo != nullptr)
+            UCHAR terminalLink = USBAudioConfiguration::InvalidID;
+            // Gets the terminal link defined in the Class-Specific AS Interface Descriptor.
+            if (usbAudioInterfaceInfo->GetTerminalLink(terminalLink))
             {
-                UCHAR terminalLink = USBAudioConfiguration::InvalidID;
-                // Gets the terminal link defined in the Class-Specific AS Interface Descriptor.
-                if (usbAudioInterfaceInfo->GetTerminalLink(terminalLink))
+                if (terminalLink == unitID)
                 {
-                    if (terminalLink == unitID)
-                    {
-                        TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - terminal link 0x%02x", terminalLink);
+                    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - terminal link 0x%02x", terminalLink);
 
-                        if (usbAudioInterfaceInfo->GetChannels(numOfChannels))
-                        {
-                            status = STATUS_SUCCESS;
-                            break;
-                        }
+                    if (usbAudioInterfaceInfo->GetChannels(streamChannels))
+                    {
+                        foundStreamChannels = true;
+                        break;
                     }
                 }
             }
         }
+    }
+
+    if (numOfChannels == 0)
+    {
+        status = STATUS_UNSUCCESSFUL;
+        if (foundStreamChannels)
+        {
+            numOfChannels = streamChannels;
+            status = STATUS_SUCCESS;
+        }
+    }
+    else if (foundStreamChannels && (numOfChannels < streamChannels))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, "Unit 0x%02x reports %u channels, but the AS interface carries %u. Using %u.", unitID, numOfChannels, streamChannels, streamChannels);
+        numOfChannels = streamChannels;
     }
 
     return status;
