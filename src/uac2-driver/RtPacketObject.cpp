@@ -282,6 +282,8 @@ void RtPacketObject::ResetInternal(
 _Use_decl_annotations_
 PAGED_CODE_SEG
 void RtPacketObject::Pause(
+    bool pauseInput,
+    bool pauseOutput
 )
 {
     PAGED_CODE();
@@ -308,8 +310,14 @@ void RtPacketObject::Pause(
 
     WdfWaitLockAcquire(m_rtPacketLock, nullptr);
 
-    pause(m_inputRtPacketInfo, m_numOfInputDevices);
-    pause(m_outputRtPacketInfo, m_numOfOutputDevices);
+    if (pauseInput)
+    {
+        pause(m_inputRtPacketInfo, m_numOfInputDevices);
+    }
+    if (pauseOutput)
+    {
+        pause(m_outputRtPacketInfo, m_numOfOutputDevices);
+    }
 
     WdfWaitLockRelease(m_rtPacketLock);
 

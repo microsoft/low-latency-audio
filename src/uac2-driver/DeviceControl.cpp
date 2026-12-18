@@ -466,6 +466,67 @@ static NTSTATUS SetCurrentSetting(
 
 __drv_maxIRQL(PASSIVE_LEVEL)
 PAGED_CODE_SEG
+static USHORT GetRangeParameterBlockLength(
+    _In_ ULONG numSubRanges,
+    _In_ ULONG subRangeSize
+)
+/*++
+
+Routine Description:
+
+    Returns the size of a RANGE parameter block with numSubRanges subranges (at least one), limited to what a control transfer can carry.
+
+--*/
+{
+    PAGED_CODE();
+
+    const ULONG maxSubRanges = (MAXUSHORT - sizeof(USHORT)) / subRangeSize;
+
+    if (numSubRanges == 0)
+    {
+        numSubRanges = 1;
+    }
+    if (numSubRanges > maxSubRanges)
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_CTRLREQUEST, "wNumSubRanges %u is too large, limiting to %u.", numSubRanges, maxSubRanges);
+        numSubRanges = maxSubRanges;
+    }
+
+    return (USHORT)(sizeof(USHORT) + numSubRanges * subRangeSize);
+}
+
+__drv_maxIRQL(PASSIVE_LEVEL)
+PAGED_CODE_SEG
+static void TrimRangeParameterBlock(
+    _Inout_ USHORT & wNumSubRanges,
+    _In_ ULONG       bufferLength,
+    _In_ ULONG       transferredLength,
+    _In_ ULONG       subRangeSize
+)
+/*++
+
+Routine Description:
+
+    Limits wNumSubRanges to the subranges the device actually returned, so callers can loop on it without reading past the data.
+
+--*/
+{
+    PAGED_CODE();
+
+    const ULONG validLength = min(bufferLength, transferredLength);
+    const ULONG receivedSubRanges = (validLength >= sizeof(USHORT)) ? ((validLength - sizeof(USHORT)) / subRangeSize) : 0;
+    const ULONG claimedSubRanges = (validLength >= sizeof(USHORT)) ? wNumSubRanges : 0;
+
+    if (claimedSubRanges > receivedSubRanges)
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_CTRLREQUEST, "RANGE response has wNumSubRanges %u but only %u bytes, using %u subranges.", claimedSubRanges, transferredLength, receivedSubRanges);
+    }
+
+    wNumSubRanges = (USHORT)min(claimedSubRanges, receivedSubRanges);
+}
+
+__drv_maxIRQL(PASSIVE_LEVEL)
+PAGED_CODE_SEG
 static NTSTATUS GetRangeParameterBlockLayout2(
     _In_ PDEVICE_CONTEXT deviceContext,
     _In_ UCHAR           interfaceNumber,
@@ -510,6 +571,7 @@ Return Value:
     PAGED_CODE();
 
     RETURN_NTSTATUS_IF_TRUE(deviceContext == nullptr, STATUS_INVALID_PARAMETER);
+    RETURN_NTSTATUS_IF_TRUE((dataBuffer != nullptr) && (length < sizeof(USHORT)), STATUS_INVALID_PARAMETER);
 
     if (dataBuffer == nullptr)
     {
@@ -535,33 +597,17 @@ Return Value:
 
     if (NT_SUCCESS(status))
     {
-        if (dataBufferLength < sizeof(USHORT))
+        NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT2 * parameterBlock = (NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT2 *)dataBufferTemp;
+        constexpr ULONG                                          subRangeSize = sizeof(NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT2) - sizeof(USHORT);
+        if (dataBuffer == nullptr)
         {
-            status = STATUS_INVALID_DEVICE_REQUEST;
+            length = GetRangeParameterBlockLength((dataBufferLength >= sizeof(USHORT)) ? parameterBlock->wNumSubRanges : 0, subRangeSize);
+            status = STATUS_BUFFER_TOO_SMALL;
         }
         else
         {
-            auto        parameterBlock = (NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT2 *)dataBufferTemp;
-            const ULONG subRangeSize = sizeof(NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT2) - sizeof(USHORT);
-            const ULONG numSubRanges = (parameterBlock->wNumSubRanges != 0) ? parameterBlock->wNumSubRanges : 1;
-            const ULONG required = sizeof(USHORT) + subRangeSize * numSubRanges;
-
-            if (required > MAXUSHORT)
-            {
-                status = STATUS_INVALID_DEVICE_REQUEST;
-            }
-            else if (dataBuffer != nullptr && ((required > length) || (required > dataBufferLength)))
-            {
-                status = STATUS_INVALID_DEVICE_REQUEST;
-            }
-            else
-            {
-                length = static_cast<USHORT>(required);
-                if (dataBuffer == nullptr)
-                {
-                    status = STATUS_BUFFER_TOO_SMALL;
-                }
-            }
+            TrimRangeParameterBlock(parameterBlock->wNumSubRanges, length, dataBufferLength, subRangeSize);
+            length = (USHORT)(sizeof(USHORT) + parameterBlock->wNumSubRanges * subRangeSize);
         }
     }
 
@@ -615,6 +661,7 @@ Return Value:
     PAGED_CODE();
 
     RETURN_NTSTATUS_IF_TRUE(deviceContext == nullptr, STATUS_INVALID_PARAMETER);
+    RETURN_NTSTATUS_IF_TRUE((dataBuffer != nullptr) && (length < sizeof(USHORT)), STATUS_INVALID_PARAMETER);
 
     if (dataBuffer == nullptr)
     {
@@ -640,33 +687,17 @@ Return Value:
 
     if (NT_SUCCESS(status))
     {
-        if (dataBufferLength < sizeof(USHORT))
+        NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT3 * parameterBlock = (NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT3 *)dataBufferTemp;
+        constexpr ULONG                                          subRangeSize = sizeof(NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT3) - sizeof(USHORT);
+        if (dataBuffer == nullptr)
         {
-            status = STATUS_INVALID_DEVICE_REQUEST;
+            length = GetRangeParameterBlockLength((dataBufferLength >= sizeof(USHORT)) ? parameterBlock->wNumSubRanges : 0, subRangeSize);
+            status = STATUS_BUFFER_TOO_SMALL;
         }
         else
         {
-            auto        parameterBlock = (NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT3 *)dataBufferTemp;
-            const ULONG subRangeSize = sizeof(NS_USBAudio0200::CONTROL_RANGE_PARAMETER_BLOCK_LAYOUT3) - sizeof(USHORT);
-            const ULONG numSubRanges = (parameterBlock->wNumSubRanges != 0) ? parameterBlock->wNumSubRanges : 1;
-            const ULONG required = sizeof(USHORT) + subRangeSize * numSubRanges;
-
-            if (required > MAXUSHORT)
-            {
-                status = STATUS_INVALID_DEVICE_REQUEST;
-            }
-            else if (dataBuffer != nullptr && ((required > length) || (required > dataBufferLength)))
-            {
-                status = STATUS_INVALID_DEVICE_REQUEST;
-            }
-            else
-            {
-                length = static_cast<USHORT>(required);
-                if (dataBuffer == nullptr)
-                {
-                    status = STATUS_BUFFER_TOO_SMALL;
-                }
-            }
+            TrimRangeParameterBlock(parameterBlock->wNumSubRanges, length, dataBufferLength, subRangeSize);
+            length = (USHORT)(sizeof(USHORT) + parameterBlock->wNumSubRanges * subRangeSize);
         }
     }
 
@@ -713,6 +744,7 @@ NTSTATUS GetRangeWithAllocate(
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = parentObject;
     RETURN_NTSTATUS_IF_FAILED(WdfMemoryCreate(&attributes, NonPagedPoolNx, DRIVER_TAG, length, &memory, (PVOID *)&parameterBlock));
+    RtlZeroMemory(parameterBlock, length);
 
     status = GetRangeParameterBlockLayout2(deviceContext, interfaceNumber, entityID, controlSelector, channelNumber, length, parameterBlock);
 
@@ -766,6 +798,7 @@ NTSTATUS GetRangeWithAllocate(
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = parentObject;
     RETURN_NTSTATUS_IF_FAILED(WdfMemoryCreate(&attributes, NonPagedPoolNx, DRIVER_TAG, length, &memory, (PVOID *)&parameterBlock));
+    RtlZeroMemory(parameterBlock, length);
 
     status = GetRangeParameterBlockLayout3(deviceContext, interfaceNumber, entityID, controlSelector, channelNumber, length, parameterBlock);
 

@@ -5542,6 +5542,7 @@ NTSTATUS USBAudio2StreamInterface::SetFormatType(
 
     RETURN_NTSTATUS_IF_TRUE(descriptor == nullptr, STATUS_INVALID_PARAMETER);
     RETURN_NTSTATUS_IF_TRUE((descriptor->bDescriptorType != NS_USBAudio0200::CS_INTERFACE) || (descriptor->bDescriptorSubtype != NS_USBAudio0200::FORMAT_TYPE), STATUS_INVALID_PARAMETER);
+    RETURN_NTSTATUS_IF_TRUE(descriptor->bLength <= offsetof(NS_USBAudio0200::CS_AS_TYPE_I_FORMAT_TYPE_DESCRIPTOR, bFormatType), STATUS_DEVICE_DATA_ERROR);
 
     switch (((NS_USBAudio0200::PCS_AS_TYPE_I_FORMAT_TYPE_DESCRIPTOR)descriptor)->bFormatType)
     {
@@ -5561,6 +5562,19 @@ NTSTATUS USBAudio2StreamInterface::SetFormatType(
         // The length of a format type I descriptor is 6, but some devices report a larger length when read, so those devices are supported."
         //
         RETURN_NTSTATUS_IF_TRUE(descriptor->bLength < NS_USBAudio0200::SIZE_OF_CS_AS_TYPE_I_FORMAT_TYPE_DESCRIPTOR, STATUS_DEVICE_DATA_ERROR);
+
+        //
+        // bSubslotSize is used as bytes per sample and as a divisor, and the stream code handles 1 to 4 bytes.
+        //
+        if ((formatITypeDescriptor->bSubslotSize < 1) || (formatITypeDescriptor->bSubslotSize > 4))
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DESCRIPTOR, "Invalid format type I descriptor: bSubslotSize %u", formatITypeDescriptor->bSubslotSize);
+            return STATUS_DEVICE_DATA_ERROR;
+        }
+        if ((formatITypeDescriptor->bBitResolution == 0) || (formatITypeDescriptor->bBitResolution > (formatITypeDescriptor->bSubslotSize * 8)))
+        {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, "Format type I descriptor bBitResolution %u does not fit bSubslotSize %u.", formatITypeDescriptor->bBitResolution, formatITypeDescriptor->bSubslotSize);
+        }
 
         m_formatITypeDescriptor = formatITypeDescriptor;
         m_enableGetFormatType = false;
@@ -5604,6 +5618,15 @@ NTSTATUS USBAudio2StreamInterface::SetFormatType(
         }
         NS_USBAudio0200::PCS_AS_TYPE_III_FORMAT_TYPE_DESCRIPTOR formatIIITypeDescriptor = (NS_USBAudio0200::PCS_AS_TYPE_III_FORMAT_TYPE_DESCRIPTOR)descriptor;
         RETURN_NTSTATUS_IF_TRUE(descriptor->bLength != NS_USBAudio0200::SIZE_OF_CS_AS_TYPE_III_FORMAT_TYPE_DESCRIPTOR, STATUS_DEVICE_DATA_ERROR);
+
+        //
+        // Type III uses 2-byte subslots (UAC2 Format Types, Table 2-4), and the stream code assumes 2 bytes per sample.
+        //
+        if (formatIIITypeDescriptor->bSubslotSize != 2)
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DESCRIPTOR, "Invalid format type III descriptor: bSubslotSize %u", formatIIITypeDescriptor->bSubslotSize);
+            return STATUS_DEVICE_DATA_ERROR;
+        }
         m_enableGetFormatType = false;
 
         m_formatIIITypeDescriptor = formatIIITypeDescriptor;
@@ -6841,7 +6864,7 @@ USBAudioInterfaceInfo::SelectAlternateInterface(
 
                     // If you want to allow selection of audio data format, modify this.
                     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - bytes per sample %u , desired bytes per sample %u, valid bits per sample %u, desired valid bits per sample %u, channels %u", usbAudioStreamInterface->GetBytesPerSample(), desiredBytesPerSample, usbAudioStreamInterface->GetValidBitsPerSample(), desiredValidBitsPerSample, usbAudioStreamInterface->GetCurrentChannels());
-                    if ((usbAudioStreamInterface->GetBytesPerSample() == desiredBytesPerSample) && (usbAudioStreamInterface->GetValidBitsPerSample() == desiredValidBitsPerSample) && (usbAudioStreamInterface->GetCurrentChannels() != 0))
+                    if ((usbAudioStreamInterface->GetBytesPerSample() == desiredBytesPerSample) && (usbAudioStreamInterface->GetBytesPerSample() != 0) && (usbAudioStreamInterface->GetValidBitsPerSample() == desiredValidBitsPerSample) && (usbAudioStreamInterface->GetCurrentChannels() != 0))
                     {
                         if (currentSettings.Channels < usbAudioStreamInterface->GetCurrentChannels())
                         {
@@ -7180,6 +7203,15 @@ NTSTATUS USBAudioStreamInterfaceGroup::SelectAlternateInterface(
         }
     }
 
+    // No alternate setting of this direction carries the format. Keep the current settings, which
+    // still describe the interface that is selected, instead of clearing them.
+    if ((currentSettings.Channels == 0) && (isInput ? HasInputIsochronousInterface() : HasOutputIsochronousInterface()))
+    {
+        status = STATUS_NOT_SUPPORTED;
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DESCRIPTOR, "%!FUNC! no %s alternate setting has format type %u, format %u, %u bytes per sample, %u valid bits, %!STATUS!", isInput ? "input" : "output", desiredFormatType, desiredFormat, desiredBytesPerSample, desiredValidBitsPerSample, status);
+        return status;
+    }
+
     //
     // Even if iChannelNames is set, if the string descriptor is an internal device, iChannelNames is invalid.
     //
@@ -7327,6 +7359,7 @@ Return Value:
 
     // Set the desiredSampleRate for the device.
     RETURN_NTSTATUS_IF_FAILED(GetCurrentSampleFrequency(sampleRate));
+    const ULONG previousSampleRate = sampleRate;
 
     if (((sampleRate != desiredSampleRate) || (forceSetSampleRate)) && CanSetSampleFrequency())
     {
@@ -7344,11 +7377,37 @@ Return Value:
 #endif
     }
 
-    // Determines the input interface and alternate settings.
-    RETURN_NTSTATUS_IF_FAILED(SelectAlternateInterface(true, audioStreamPropertySet, desiredFormatType, desiredFormat, inputDesiredBytesPerSample, inputDesiredValidBitsPerSample));
+    // The selection and the bandwidth check below can fail after the property set was updated. On failure, the
+    // property set and the device clock go back to their previous values, which still describe the selected interfaces.
+    const AUDIO_PROPERTY    previousInputProperty = audioStreamPropertySet.InputProperty;
+    const AUDIO_PROPERTY    previousOutputProperty = audioStreamPropertySet.OutputProperty;
+    const FEEDBACK_PROPERTY previousFeedbackProperty = audioStreamPropertySet.FeedbackProperty;
+    const bool              previousIsDeviceAdaptive = audioStreamPropertySet.IsDeviceAdaptive;
+    const bool              previousIsDeviceSynchronous = audioStreamPropertySet.IsDeviceSynchronous;
+    auto                    restorePreviousSettings = [&]() {
+        audioStreamPropertySet.InputProperty = previousInputProperty;
+        audioStreamPropertySet.OutputProperty = previousOutputProperty;
+        audioStreamPropertySet.FeedbackProperty = previousFeedbackProperty;
+        audioStreamPropertySet.IsDeviceAdaptive = previousIsDeviceAdaptive;
+        audioStreamPropertySet.IsDeviceSynchronous = previousIsDeviceSynchronous;
+        if (sampleRate != previousSampleRate)
+        {
+            NTSTATUS restoreStatus = SetCurrentSampleFrequency(previousSampleRate);
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, " - restored the sample rate to %u after a failed change, %!STATUS!", previousSampleRate, restoreStatus);
+        }
+    };
 
-    // Determines the output interface and alternate settings.
-    RETURN_NTSTATUS_IF_FAILED(SelectAlternateInterface(false, audioStreamPropertySet, desiredFormatType, desiredFormat, outputDesiredBytesPerSample, outputDesiredValidBitsPerSample));
+    // Determines the input interface and alternate settings, then the output interface and alternate settings.
+    status = SelectAlternateInterface(true, audioStreamPropertySet, desiredFormatType, desiredFormat, inputDesiredBytesPerSample, inputDesiredValidBitsPerSample);
+    if (NT_SUCCESS(status))
+    {
+        status = SelectAlternateInterface(false, audioStreamPropertySet, desiredFormatType, desiredFormat, outputDesiredBytesPerSample, outputDesiredValidBitsPerSample);
+    }
+    if (!NT_SUCCESS(status))
+    {
+        restorePreviousSettings();
+        RETURN_NTSTATUS_IF_FAILED(status);
+    }
 
     // Check if the sampleRate exceeds the upper limit
     ULONG calcMaxSampleRate = min(audioStreamPropertySet.InputProperty.CalcMaxSampleRate, audioStreamPropertySet.OutputProperty.CalcMaxSampleRate);
@@ -7357,6 +7416,7 @@ Return Value:
         if (sampleRate > calcMaxSampleRate)
         {
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - The desired sampling rate %u Hz exceeds the calculated upper limit %u Hz", sampleRate, calcMaxSampleRate);
+            restorePreviousSettings();
             RETURN_NTSTATUS_IF_FAILED(STATUS_INVALID_PARAMETER);
         }
         // Rebuild the valid range of sample rates
@@ -8929,20 +8989,23 @@ USBAudioConfiguration::ParseDescriptors(PUSB_CONFIGURATION_DESCRIPTOR usbConfigu
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
+    if (NT_SUCCESS(status) && (m_usbAudioControlInterface == nullptr))
+    {
+        // A UAC2 streaming interface was found, but no UAC2 audio control interface.
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DESCRIPTOR, "No USB Audio 2.0 audio control interface found.");
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
     if (NT_SUCCESS(status))
     {
-        ASSERT(m_usbAudioControlInterface != nullptr);
-        if (m_usbAudioControlInterface != nullptr)
+        m_clockEntityCountForTerminal = m_usbAudioControlInterface->GetClockEntityCountForTerminal();
+
+        if (IsEnableInterruptMessage())
         {
-            m_clockEntityCountForTerminal = m_usbAudioControlInterface->GetClockEntityCountForTerminal();
-
-            if (IsEnableInterruptMessage())
-            {
-                m_usbAudioControlInterface->GetInterruptDataMessageEndpoint(m_deviceContext->InterruptMessageProperty.IsValid, m_deviceContext->InterruptMessageProperty.InterfaceNumber, m_deviceContext->InterruptMessageProperty.EndpointNumber, m_deviceContext->InterruptMessageProperty.Interval);
-            }
-
-            status = BuildUsbAudioStreamInterfaceGroups();
+            m_usbAudioControlInterface->GetInterruptDataMessageEndpoint(m_deviceContext->InterruptMessageProperty.IsValid, m_deviceContext->InterruptMessageProperty.InterfaceNumber, m_deviceContext->InterruptMessageProperty.EndpointNumber, m_deviceContext->InterruptMessageProperty.Interval);
         }
+
+        status = BuildUsbAudioStreamInterfaceGroups();
     }
 
     if (NT_SUCCESS(status))
@@ -8995,14 +9058,11 @@ Return Value:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DESCRIPTOR, "%!FUNC! Entry");
 
     RETURN_NTSTATUS_IF_TRUE(m_usbAudioStreamInterfaceInfo == nullptr, STATUS_UNSUCCESSFUL);
+    RETURN_NTSTATUS_IF_TRUE(m_usbAudioControlInterface == nullptr, STATUS_DEVICE_CONFIGURATION_ERROR);
 
-    ASSERT(m_usbAudioControlInterface != nullptr);
-    if (m_usbAudioControlInterface != nullptr)
-    {
-        RETURN_NTSTATUS_IF_FAILED(m_usbAudioControlInterface->ReconnectClockAll(m_deviceContext));
+    RETURN_NTSTATUS_IF_FAILED(m_usbAudioControlInterface->ReconnectClockAll(m_deviceContext));
 
-        RETURN_NTSTATUS_IF_FAILED(m_usbAudioControlInterface->QueryRangeAttributeAll(m_deviceContext));
-    }
+    RETURN_NTSTATUS_IF_FAILED(m_usbAudioControlInterface->QueryRangeAttributeAll(m_deviceContext));
 
     //
     // https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/usb-2-0-audio-drivers
@@ -9545,6 +9605,7 @@ USBAudioConfiguration::GetDescriptor(
         {
             return status;
         }
+        RtlZeroMemory(descriptor, length);
         UsbBuildGetDescriptorRequest(
             urb,                                                    // Points to the URB to be formatted
             (USHORT)sizeof(struct _URB_CONTROL_DESCRIPTOR_REQUEST), // Size of the URB.
@@ -9583,8 +9644,22 @@ USBAudioConfiguration::GetDescriptor(
             else
             {
                 PUSB_COMMON_DESCRIPTOR commonDesc = (PUSB_COMMON_DESCRIPTOR)descriptor;
+                const ULONG            transferredLength = urb->UrbControlDescriptorRequest.TransferBufferLength;
+
+                if ((transferredLength < sizeof(USB_COMMON_DESCRIPTOR)) || (commonDesc->bDescriptorType != urbDescriptorType))
+                {
+                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DESCRIPTOR, "Invalid descriptor response, type %u, index %u, transferred %u bytes, bDescriptorType %u", urbDescriptorType, index, transferredLength, commonDesc->bDescriptorType);
+                    status = STATUS_DEVICE_DATA_ERROR;
+                    break;
+                }
                 if (commonDesc->bLength <= length)
                 {
+                    if (commonDesc->bLength > transferredLength)
+                    {
+                        // Only use the bytes the device actually sent.
+                        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, "Descriptor bLength %u is longer than the %u bytes transferred.", commonDesc->bLength, transferredLength);
+                        commonDesc->bLength = (UCHAR)transferredLength;
+                    }
                     // Success.
                     break;
                 }
@@ -9666,19 +9741,25 @@ USBAudioConfiguration::GetStringDescriptor(
     }
     descriptor = static_cast<PUSB_STRING_DESCRIPTOR>(data);
 
-    ULONG languages = (descriptor->bLength - 2) / sizeof(WCHAR);
+    //
+    // String descriptor zero lists the supported LANGIDs. If it lists none, keep the requested languageId.
+    //
+    if (descriptor->bLength >= 4)
+    {
+        ULONG languages = (descriptor->bLength - 2) / sizeof(WCHAR);
 
-    ULONG i;
-    for (i = 0; i < languages; ++i)
-    {
-        if (descriptor->bString[i] == languageId)
+        ULONG i;
+        for (i = 0; i < languages; ++i)
         {
-            break;
+            if (descriptor->bString[i] == languageId)
+            {
+                break;
+            }
         }
-    }
-    if (i == languages)
-    {
-        languageId = descriptor->bString[0];
+        if (i == languages)
+        {
+            languageId = descriptor->bString[0];
+        }
     }
 
     WdfObjectDelete(descriptorMemory);
