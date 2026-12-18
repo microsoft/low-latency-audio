@@ -521,7 +521,7 @@ ULONG GetSampleRateFromIndex(_In_ ULONG Index)
 }
 
 PAGED_CODE_SEG
-NTSTATUS GetSampleRateMask(
+ULONG GetSampleRateMask(
     _In_ ULONG SampleRate
 )
 {
@@ -532,10 +532,10 @@ NTSTATUS GetSampleRateMask(
     {
         if (SampleRate == c_SampleRateList[frameRateListIndex])
         {
-            sampleRateMask = 1 << frameRateListIndex;
+            sampleRateMask = 1UL << frameRateListIndex;
+            break;
         }
     }
-    ASSERT(sampleRateMask != 0);
 
     return sampleRateMask;
 }
@@ -726,7 +726,7 @@ ULONG ConvertSpeakerPositions(
 }
 
 PAGED_CODE_SEG
-NTSTATUS GetChannelsFromMask(
+ULONG GetChannelsFromMask(
     _In_ DWORD ChannelMask
 )
 {

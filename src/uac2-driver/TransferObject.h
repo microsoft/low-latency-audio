@@ -224,25 +224,7 @@ class TransferObject
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
-    PUCHAR GetIsoPacketBuffer(
-        _In_ ULONG isoPacket
-    );
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
     PUCHAR GetRecordedIsoPacketBuffer(
-        _In_ ULONG isoPacket
-    );
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    ULONG GetIsoPacketOffset(
-        _In_ ULONG isoPacket
-    );
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    ULONG GetIsoPacketLength(
         _In_ ULONG isoPacket
     );
 
@@ -344,13 +326,13 @@ class TransferObject
     PUCHAR                   m_isoPacketBuffer[UAC_MAX_CLASSIC_FRAMES_PER_IRP * UAC_MAX_FRAMES_PER_MS]{0};
     ULONG                    m_isoPacketLength[UAC_MAX_CLASSIC_FRAMES_PER_IRP * UAC_MAX_FRAMES_PER_MS]{0};
     ULONG                    m_totalProcessedBytesSoFar[UAC_MAX_CLASSIC_FRAMES_PER_IRP * UAC_MAX_FRAMES_PER_MS]{0};
-    WDFSPINLOCK              m_spinLock{nullptr};
-    WDFSPINLOCK              m_releaseWorkItemSpinLock{nullptr};
+    WDFSPINLOCK              m_spinLock{nullptr};                // Lock order: m_spinLock -> DEVICE_CONTEXT::IsochronousRequestSpinLock. Never acquire in reverse.
+    WDFSPINLOCK              m_releaseWorkItemSpinLock{nullptr}; // Protects WORK_ITEM_CONTEXT. Always acquired alone.
     WDFWORKITEM              m_releaseWorkItem{nullptr};
-    ULONGLONG                m_completedTimeUs{0ULL};   // Time when the URB was processed (microseconds)
-    ULONGLONG                m_qpcPosition{0ULL};       // Time when the URB was processed (query performance counter value)
-    ULONGLONG                m_periodUs{0ULL};          // Interval between the time the previous URB was processed and the time this URB was processed; 0 for the first URB (microseconds)
-    ULONGLONG                m_periodQPCPosition{0ULL}; // Interval between the time the previous URB was processed and the time this URB was processed; 0 for the first URB (query performance counter value)
+    ULONGLONG                m_completedTimeUs{0ULL};            // Time when the URB was processed (microseconds)
+    ULONGLONG                m_qpcPosition{0ULL};                // Time when the URB was processed (query performance counter value)
+    ULONGLONG                m_periodUs{0ULL};                   // Interval between the time the previous URB was processed and the time this URB was processed; 0 for the first URB (microseconds)
+    ULONGLONG                m_periodQPCPosition{0ULL};          // Interval between the time the previous URB was processed and the time this URB was processed; 0 for the first URB (query performance counter value)
     LONG                     m_referenceCounter{0};
 };
 

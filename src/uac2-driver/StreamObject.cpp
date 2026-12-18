@@ -501,10 +501,7 @@ void StreamObject::CompleteRequest(
 
     if ((lastTimeUs != 0) && (timeDiffUs > thresholdUs))
     {
-        if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecHeaderRegistered())
-        {
-            m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
-        }
+        InterlockedExchange(&m_overloadDetected, TRUE);
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "process transfer %s: dropout detected. Elapsed time after previous DPC: %llu us, threshold %uus.", GetDirectionString(direction), timeDiffUs, thresholdUs);
         m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedElapsedTime, (ULONG)(timeDiffUs - thresholdUs));
     }
@@ -1760,6 +1757,10 @@ void StreamObject::MixingEngineThreadMain(
 
         if (!IsMixingEngineThreadReady())
         {
+            //
+            // Ignore overloads detected in the DPC before the mixing engine thread is ready.
+            //
+            InterlockedExchange(&m_overloadDetected, FALSE);
             continue;
         }
 
@@ -1805,6 +1806,17 @@ void StreamObject::MixingEngineThreadMain(
                 m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedInDPC, (ULONG)(inElapsedTimeAfterDpc - thresholdUs));
             }
         }
+
+        //
+        // Reflect the overload detected in CompleteRequest() (DISPATCH_LEVEL).
+        //
+        const bool overloadDetectedInDpc = (InterlockedExchange(&m_overloadDetected, FALSE) != FALSE);
+
+        if (overloadDetectedInDpc && (m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecHeaderRegistered())
+        {
+            m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
+        }
+
         m_audioIsochronousEngine->ReleaseAsioWaitLock();
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control
@@ -2277,6 +2289,9 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
 
         if (!IsMixingEngineThreadReady())
         {
+            //
+            // Ignore overloads detected in the DPC before the mixing engine thread is ready.
+            //
             continue;
         }
 
@@ -2306,6 +2321,12 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
         {
             inElapsedTimeAfterDpc = (LONG)((LONGLONG)currentTimePCUs - m_outputIsoRequestCompletionTime.LastTimeUs);
         }
+
+        //
+        // Overloads detected in CompleteRequest() (DISPATCH_LEVEL) are reported only to the ASIO client.
+        // There is no ASIO client in this path, so discard the flag here.
+        //
+        InterlockedExchange(&m_overloadDetected, FALSE); // clear only
 
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control
@@ -2621,6 +2642,9 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
 
         if (!IsMixingEngineThreadReady())
         {
+            //
+            // Ignore overloads detected in the DPC before the mixing engine thread is ready.
+            //
             continue;
         }
 
@@ -2639,6 +2663,12 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
         SaveWakeUpTimePCUs(currentTimePCUs);
 
         ULONG pcDiffUs = static_cast<ULONG>(GetWakeUpDiffPCUs());
+
+        //
+        // Overloads detected in CompleteRequest() (DISPATCH_LEVEL) are reported only to the ASIO client.
+        // There is no ASIO client in this path, so discard the flag here.
+        //
+        InterlockedExchange(&m_overloadDetected, FALSE); // clear only
 
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control

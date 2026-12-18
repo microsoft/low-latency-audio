@@ -633,6 +633,7 @@ class AudioIsochronousEngine
     NTSTATUS
     SetAsioBuffer(
         _In_ WDFFILEOBJECT fileObject,
+        _In_ bool          is32bitProcess,
         _In_ ULONG         recBufferLength,
         _Inout_ PBYTE      recBuffer,
         _In_ ULONG         recBufferOffset,

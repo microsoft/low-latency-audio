@@ -23,6 +23,7 @@ Environment:
 --*/
 
 #include "framework.h"
+#include <new>
 #include <devguid.h> // Device guids
 #include <devioctl.h>
 #include <ks.h>
@@ -88,7 +89,7 @@ static HANDLE OpenUsbDeviceCore(
                 // Allocate the buffer for the device interface detail data.
                 PSP_DEVICE_INTERFACE_DETAIL_DATA deviceInterfaceDetailData = nullptr;
 
-                deviceInterfaceDetailData = (PSP_DEVICE_INTERFACE_DETAIL_DATA) new BYTE[deviceInterfaceDetailDataSize];
+                deviceInterfaceDetailData = (PSP_DEVICE_INTERFACE_DETAIL_DATA) new (std::nothrow) BYTE[deviceInterfaceDetailDataSize];
 
                 if (!deviceInterfaceDetailData)
                 {
@@ -211,10 +212,22 @@ BOOL GetChannelInfo(
         DWORD error = GetLastError();
         if ((error == ERROR_MORE_DATA) && (bytesReturned >= sizeof(UAC_GET_CHANNEL_INFO_CONTEXT)))
         {
-            *channelInfo = (PUAC_GET_CHANNEL_INFO_CONTEXT)(new BYTE[bytesReturned]);
-            if (channelInfo != nullptr)
+            *channelInfo = (PUAC_GET_CHANNEL_INFO_CONTEXT)(new (std::nothrow) BYTE[bytesReturned]);
+            if (*channelInfo != nullptr)
             {
-                result = DeviceIoControl(deviceHandle, IOCTL_KS_PROPERTY, &privateProperty, sizeof(KSPROPERTY), *channelInfo, bytesReturned, &bytesReturned, nullptr);
+                const ULONG allocatedSize = bytesReturned;
+
+                result = DeviceIoControl(deviceHandle, IOCTL_KS_PROPERTY, &privateProperty, sizeof(KSPROPERTY), *channelInfo, allocatedSize, &bytesReturned, nullptr);
+                if (result)
+                {
+                    const size_t headerSize = FIELD_OFFSET(UAC_GET_CHANNEL_INFO_CONTEXT, Channel);
+                    if ((bytesReturned < headerSize) ||
+                        (bytesReturned > allocatedSize) ||
+                        ((*channelInfo)->NumChannels > ((bytesReturned - headerSize) / sizeof(UAC_CHANNEL_INFO))))
+                    {
+                        result = FALSE;
+                    }
+                }
                 if (!result)
                 {
                     delete[] (BYTE *)(*channelInfo);
@@ -259,10 +272,22 @@ BOOL GetClockInfo(
         DWORD error = GetLastError();
         if ((error == ERROR_MORE_DATA) && (bytesReturned >= sizeof(UAC_GET_CLOCK_INFO_CONTEXT)))
         {
-            *clockInfo = (PUAC_GET_CLOCK_INFO_CONTEXT)(new BYTE[bytesReturned]);
-            if (clockInfo != nullptr)
+            *clockInfo = (PUAC_GET_CLOCK_INFO_CONTEXT)(new (std::nothrow) BYTE[bytesReturned]);
+            if (*clockInfo != nullptr)
             {
-                result = DeviceIoControl(deviceHandle, IOCTL_KS_PROPERTY, &privateProperty, sizeof(KSPROPERTY), *clockInfo, bytesReturned, &bytesReturned, nullptr);
+                const ULONG allocatedSize = bytesReturned;
+
+                result = DeviceIoControl(deviceHandle, IOCTL_KS_PROPERTY, &privateProperty, sizeof(KSPROPERTY), *clockInfo, allocatedSize, &bytesReturned, nullptr);
+                if (result)
+                {
+                    const size_t headerSize = FIELD_OFFSET(UAC_GET_CLOCK_INFO_CONTEXT, ClockSource);
+                    if ((bytesReturned < headerSize) ||
+                        (bytesReturned > allocatedSize) ||
+                        ((*clockInfo)->NumClockSource > ((bytesReturned - headerSize) / sizeof(UAC_CLOCK_INFO))))
+                    {
+                        result = FALSE;
+                    }
+                }
                 if (!result)
                 {
                     delete[] (BYTE *)(*clockInfo);

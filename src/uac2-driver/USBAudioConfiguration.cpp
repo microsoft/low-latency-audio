@@ -2418,6 +2418,28 @@ NTSTATUS USBAudio2ControlInterface::SetExtensionUnit(const NS_USBAudio::PCS_GENE
     RETURN_NTSTATUS_IF_TRUE(descriptor == nullptr, STATUS_INVALID_PARAMETER);
     RETURN_NTSTATUS_IF_TRUE((descriptor->bDescriptorType != NS_USBAudio0200::CS_INTERFACE) || (descriptor->bDescriptorSubtype != NS_USBAudio0200::EXTENSION_UNIT), STATUS_INVALID_PARAMETER);
 
+    //
+    // Validate the fixed portion of the descriptor before accessing bNrInPins.
+    // USBAudioConfiguration::ParseDescriptors validates that the range specified by bLength is fully contained within the configuration descriptor's wTotalLength.
+    //
+    RETURN_NTSTATUS_IF_TRUE(descriptor->bLength < sizeof(NS_USBAudio0200::CS_AC_EXTENSION_UNIT_DESCRIPTOR_COMMON), STATUS_DEVICE_DATA_ERROR);
+
+    NS_USBAudio0200::PCS_AC_EXTENSION_UNIT_DESCRIPTOR_COMMON extensionUnitDescriptor = (NS_USBAudio0200::PCS_AC_EXTENSION_UNIT_DESCRIPTOR_COMMON)descriptor;
+
+    const ULONG extensionUnitDescriptorSize = sizeof(NS_USBAudio0200::CS_AC_EXTENSION_UNIT_DESCRIPTOR_COMMON) +
+                                              sizeof(UCHAR) * extensionUnitDescriptor->bNrInPins + // baSourceID[p]
+                                              sizeof(UCHAR) +                                      // bNrChannels
+                                              sizeof(UCHAR) * 4 +                                  // bmChannelConfig[4]
+                                              sizeof(UCHAR) +                                      // iChannelNames
+                                              sizeof(UCHAR) +                                      // bmControls
+                                              sizeof(UCHAR);                                       // iExtension
+
+    if (descriptor->bLength < extensionUnitDescriptorSize)
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DESCRIPTOR, " - bLength = %u, descriptor size = %lu", descriptor->bLength, extensionUnitDescriptorSize);
+        status = STATUS_DEVICE_DATA_ERROR;
+    }
+
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DESCRIPTOR, "%!FUNC! Exit %!STATUS!", status);
 
     return status;
@@ -2779,7 +2801,7 @@ NTSTATUS USBAudio2ControlInterface::GetCurrentSupportedSampleFrequency(
                     // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " <PID %04x>", deviceContext->AudioProperty.ProductId);
                     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - supporting %u Hz", c_SampleRateList[sampleRateListIndex]);
 
-                    supportedSampleRate |= 1 << sampleRateListIndex;
+                    supportedSampleRate |= 1UL << sampleRateListIndex;
                 }
             }
         }
@@ -3546,10 +3568,10 @@ void USBAudio2ControlInterface::RecordClockEntity(
 {
     PAGED_CODE();
 
-    if ((m_clockEntityBitmap[bCSourceID / 32] & (1 << (bCSourceID % 32))) == 0)
+    if ((m_clockEntityBitmap[bCSourceID / 32] & (1UL << (bCSourceID % 32))) == 0)
     {
         m_clockEntityCount++;
-        m_clockEntityBitmap[bCSourceID / 32] |= (1 << (bCSourceID % 32));
+        m_clockEntityBitmap[bCSourceID / 32] |= (1UL << (bCSourceID % 32));
     }
 }
 
@@ -3560,7 +3582,7 @@ void USBAudio2ControlInterface::InterlockedSetEntityBit(
     UCHAR entityId
 )
 {
-    InterlockedOr((volatile LONG *)&(bitmap[entityId / 32]), (1 << (entityId % 32)));
+    InterlockedOr((volatile LONG *)&(bitmap[entityId / 32]), (1UL << (entityId % 32)));
 }
 
 _Use_decl_annotations_
@@ -3570,7 +3592,7 @@ bool USBAudio2ControlInterface::InterlockedTestAndClearEntityBit(
     UCHAR entityId
 )
 {
-    return (InterlockedAnd((volatile LONG *)&(bitmap[entityId / 32]), ~(1 << (entityId % 32))) & (1 << (entityId % 32))) ? true : false;
+    return (InterlockedAnd((volatile LONG *)&(bitmap[entityId / 32]), ~(1UL << (entityId % 32))) & (1UL << (entityId % 32))) ? true : false;
 }
 
 _Use_decl_annotations_
@@ -3580,7 +3602,7 @@ bool USBAudio2ControlInterface::InterlockedTestEntityBit(
     UCHAR entityId
 )
 {
-    return (InterlockedCompareExchange((volatile LONG *)&(bitmap[entityId / 32]), 0, 0) & (1 << (entityId % 32))) ? true : false;
+    return (InterlockedCompareExchange((volatile LONG *)&(bitmap[entityId / 32]), 0, 0) & (1UL << (entityId % 32))) ? true : false;
 }
 
 PAGED_CODE_SEG
@@ -4013,8 +4035,8 @@ ULONG USBAudio2ControlInterface::GetUnitOutputChannelCount(
                 {
                     NS_USBAudio0200::PCS_AC_FEATURE_UNIT_DESCRIPTOR featureUnitDescriptor = (NS_USBAudio0200::PCS_AC_FEATURE_UNIT_DESCRIPTOR)genericAudioDescriptor.Descriptor;
                     UCHAR                                           numOfChannels = (featureUnitDescriptor->bLength - offsetof(NS_USBAudio0200::CS_AC_FEATURE_UNIT_DESCRIPTOR, ch)) / (sizeof(NS_USBAudio0200::CS_AC_FEATURE_UNIT_DESCRIPTOR::ch[0]));
-                    numOfChannels = (numOfChannels == 0) ? 0 : (numOfChannels - 1);
-                    return numOfChannels;
+                    UCHAR                                           numOfLogicalChannels = (numOfChannels == 0) ? 0 : (numOfChannels - 1);
+                    return numOfLogicalChannels;
                 }
                 break;
             case NS_USBAudio0200::PROCESSING_UNIT:
@@ -4104,9 +4126,9 @@ NTSTATUS USBAudio2ControlInterface::SearchInputTerminalFromOutputTerminal(
                 TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - feature unit unit id %02x", featureUnitDescriptor->bUnitID);
                 if (featureUnitDescriptor->bUnitID == sourceID)
                 {
-                    UCHAR size = 4; // CS_AC_FEATURE_UNIT_DESCRIPTOR::bmaControls
-                    UCHAR channels = (featureUnitDescriptor->bLength - offsetof(NS_USBAudio0200::CS_AC_FEATURE_UNIT_DESCRIPTOR, ch)) / size;
-                    for (UCHAR ch = 0; ch < channels; ++ch)
+                    // numOfFeatureChannels includes the master channel (bmaControls(0)).
+                    UCHAR numOfFeatureChannels = (featureUnitDescriptor->bLength - offsetof(NS_USBAudio0200::CS_AC_FEATURE_UNIT_DESCRIPTOR, ch)) / (sizeof(NS_USBAudio0200::CS_AC_FEATURE_UNIT_DESCRIPTOR::ch[0]));
+                    for (UCHAR ch = 0; ch < numOfFeatureChannels; ++ch)
                     {
                         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - feature unit ch[%u] bmaControls %02x %02x %02x %02x", ch, featureUnitDescriptor->ch[ch].bmaControls[3], featureUnitDescriptor->ch[ch].bmaControls[2], featureUnitDescriptor->ch[ch].bmaControls[1], featureUnitDescriptor->ch[ch].bmaControls[0]);
                         if (featureUnitDescriptor->ch[ch].bmaControls[0] & NS_USBAudio0200::FEATURE_UNIT_BMA_MUTE_CONTROL_MASK)
@@ -4288,7 +4310,7 @@ NTSTATUS USBAudio2ControlInterface::TraverseTowardForward(
                 }
             }
         }
-
+        break;
         default:
         case NS_USBAudio0200::SELECTOR_UNIT:
         case NS_USBAudio0200::INPUT_TERMINAL:
@@ -5446,11 +5468,14 @@ bool USBAudio2StreamInterface::IsValidAlternateSetting(
 {
     PAGED_CODE();
 
-    // UCHAR controlSize = validAlternateSettingMap & 0xff;
+    validAlternateSettingMap >>= 8; // 32 - 8 bits remain after the shift
 
-    validAlternateSettingMap >>= 8;
+    if (alternateSetting >= (32 - 8))
+    {
+        return false;
+    }
 
-    return (validAlternateSettingMap & (1 << alternateSetting)) ? true : false;
+    return (validAlternateSettingMap & (1UL << alternateSetting)) ? true : false;
 }
 
 _Use_decl_annotations_
@@ -7401,7 +7426,7 @@ Return Value:
             {
                 TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - Not supported %u Hz", c_SampleRateList[sampleRateListIndex]);
 
-                audioStreamPropertySet.AudioProperty.SupportedSampleRate &= ~(1 << sampleRateListIndex);
+                audioStreamPropertySet.AudioProperty.SupportedSampleRate &= ~(1UL << sampleRateListIndex);
             }
         }
     }
@@ -8682,32 +8707,6 @@ USBAudioConfiguration::ParseEndpointCompanionDescriptor(PUSB_SUPERSPEED_ENDPOINT
     return status;
 }
 
-__drv_maxIRQL(PASSIVE_LEVEL)
-PAGED_CODE_SEG
-static NTSTATUS ValidateExtensionUnitDescriptor(
-    _In_ const NS_USBAudio::PCS_GENERIC_AUDIO_DESCRIPTOR descriptor
-)
-{
-    PAGED_CODE();
-
-    //
-    // The unit graph walkers read baSourceID[bNrInPins] and bNrChannels, so those must be inside bLength.
-    // USBAudioConfiguration::ParseDescriptors validates that bLength is inside wTotalLength.
-    //
-    RETURN_NTSTATUS_IF_TRUE(descriptor->bLength < sizeof(NS_USBAudio0200::CS_AC_EXTENSION_UNIT_DESCRIPTOR_COMMON), STATUS_DEVICE_DATA_ERROR);
-
-    const NS_USBAudio0200::PCS_AC_EXTENSION_UNIT_DESCRIPTOR_COMMON extensionUnitDescriptor = (NS_USBAudio0200::PCS_AC_EXTENSION_UNIT_DESCRIPTOR_COMMON)descriptor;
-    const ULONG                                                    minimumLength = sizeof(NS_USBAudio0200::CS_AC_EXTENSION_UNIT_DESCRIPTOR_COMMON) + extensionUnitDescriptor->bNrInPins + sizeof(UCHAR); // baSourceID[p], bNrChannels
-
-    if (descriptor->bLength < minimumLength)
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DESCRIPTOR, " - extension unit bLength = %u, minimum descriptor size = %lu", descriptor->bLength, minimumLength);
-        return STATUS_DEVICE_DATA_ERROR;
-    }
-
-    return STATUS_SUCCESS;
-}
-
 _Use_decl_annotations_
 PAGED_CODE_SEG
 NTSTATUS
@@ -8764,7 +8763,8 @@ USBAudioConfiguration::ParseCSInterface(const NS_USBAudio::PCS_GENERIC_AUDIO_DES
             case NS_USBAudio0200::PROCESSING_UNIT:
                 break;
             case NS_USBAudio0200::EXTENSION_UNIT:
-                status = ValidateExtensionUnitDescriptor(descriptor);
+                // Extension Units are not supported, but some fields of the descriptor are referenced, so only the length is validated.
+                status = ((USBAudioControlInterface *)lastInterface)->SetExtensionUnit(descriptor);
                 break;
             case NS_USBAudio0200::CLOCK_SELECTOR:
                 status = ((USBAudioControlInterface *)lastInterface)->SetClockSelector(descriptor);
@@ -8902,7 +8902,11 @@ USBAudioConfiguration::ParseDescriptors(PUSB_CONFIGURATION_DESCRIPTOR usbConfigu
     }
     if (m_deviceContext->DeviceName != nullptr)
     {
-        RtlStringCchCopyW(m_deviceContext->ProductName, UAC_MAX_PRODUCT_NAME_LENGTH, m_deviceContext->DeviceName);
+        NTSTATUS copyStatus = RtlStringCchCopyW(m_deviceContext->ProductName, UAC_MAX_PRODUCT_NAME_LENGTH, m_deviceContext->DeviceName);
+        if (!NT_SUCCESS(copyStatus))
+        {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! product name truncated %!STATUS!", copyStatus);
+        }
     }
 
     if (m_deviceContext->SerialNumber == nullptr)

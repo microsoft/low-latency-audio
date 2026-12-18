@@ -118,7 +118,7 @@ ULONG GetSampleRateFromIndex(
 );
 
 PAGED_CODE_SEG
-NTSTATUS GetSampleRateMask(
+ULONG GetSampleRateMask(
     _In_ ULONG SampleRate
 );
 
@@ -146,7 +146,7 @@ ULONG ConvertSpeakerPositions(
 );
 
 PAGED_CODE_SEG
-NTSTATUS GetChannelsFromMask(
+ULONG GetChannelsFromMask(
     _In_ DWORD ChannelMask
 );
 
@@ -195,16 +195,15 @@ NTSTATUS AddPropertyToCircuitInterface(
 
 PAGED_CODE_SEG
 WORD GetFormatTagFromAcxDataFormat(
-    _In_    ACXDATAFORMAT   DataFormat
+    _In_ ACXDATAFORMAT DataFormat
 );
 
 PAGED_CODE_SEG
-NTSTATUS ConvertWaveFormatExToWaveFormatExtensible
-(
-    _In_    WDFDEVICE       Device,
-    _In_    ACXCIRCUIT      Circuit,
-    _In_    ACXDATAFORMAT   DataFormatEx,
-    _Out_   ACXDATAFORMAT& DataFormatExtensible
+NTSTATUS ConvertWaveFormatExToWaveFormatExtensible(
+    _In_ WDFDEVICE        Device,
+    _In_ ACXCIRCUIT       Circuit,
+    _In_ ACXDATAFORMAT    DataFormatEx,
+    _Out_ ACXDATAFORMAT & DataFormatExtensible
 );
 
 extern const DSP_DEVPROPERTY c_InterfaceProperties[];

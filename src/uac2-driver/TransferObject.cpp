@@ -203,6 +203,7 @@ TransferObject::AttachDataBuffer(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, m_index = %u, numIsoPackets = %u, isoPacketSize = %u, maxXferSize = %u", m_index, numIsoPackets, isoPacketSize, maxXferSize);
 
     IF_TRUE_ACTION_JUMP(numIsoPackets == 0, status = STATUS_INVALID_PARAMETER, AttachDataBuffer_Exit);
+    IF_TRUE_ACTION_JUMP(numIsoPackets > ARRAYSIZE(m_isoPacketBuffer), status = STATUS_INVALID_PARAMETER, AttachDataBuffer_Exit);
     IF_TRUE_ACTION_JUMP(isoPacketSize == 0, status = STATUS_INVALID_PARAMETER, AttachDataBuffer_Exit);
     IF_TRUE_ACTION_JUMP(maxXferSize == 0, status = STATUS_INVALID_PARAMETER, AttachDataBuffer_Exit);
 
@@ -920,8 +921,12 @@ TransferObject::SendIsochronousRequest(
     NT_ASSERT(requestContext != nullptr);
 
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "GetIsochronousRequestContext(request) = %p", requestContext);
+
     //
     // Associate the URB with the request.
+    // WdfUsbTargetPipeFormatRequestForUrb is called while holding m_spinLock intentionally.
+    // It can be called at IRQL <= DISPATCH_LEVEL, only formats the request without issuing I/O, so the impact on the lock hold time is small.
+    // WdfRequestSend is called outside the lock.
     //
     status = WdfUsbTargetPipeFormatRequestForUrb(pipe, m_request, m_urbMemory, nullptr);
     if (!NT_SUCCESS(status))
@@ -1439,60 +1444,20 @@ TransferObject::GetTransferredBytesInThisIrp()
 _Use_decl_annotations_
 PAGED_CODE_SEG
 PUCHAR
-TransferObject::GetIsoPacketBuffer(
-    ULONG IsoPacket
-)
-{
-    PUCHAR buffer = nullptr;
-
-    PAGED_CODE();
-
-    if (m_urb != nullptr)
-    {
-        buffer = &(m_dataBuffer[m_urb->UrbIsochronousTransfer.IsoPacket[IsoPacket].Offset]);
-    }
-
-    return buffer;
-}
-
-_Use_decl_annotations_
-PAGED_CODE_SEG
-PUCHAR
 TransferObject::GetRecordedIsoPacketBuffer(
     ULONG isoPacket
 )
 {
     PAGED_CODE();
 
+    ASSERT(isoPacket < ARRAYSIZE(m_isoPacketBuffer));
+
+    if (isoPacket >= ARRAYSIZE(m_isoPacketBuffer))
+    {
+        return nullptr;
+    }
+
     return m_isoPacketBuffer[isoPacket];
-}
-
-_Use_decl_annotations_
-PAGED_CODE_SEG
-ULONG
-TransferObject::GetIsoPacketOffset(
-    ULONG isoPacket
-)
-{
-    PAGED_CODE();
-
-    ASSERT(m_urb != nullptr);
-
-    return m_urb->UrbIsochronousTransfer.IsoPacket[isoPacket].Offset;
-}
-
-_Use_decl_annotations_
-PAGED_CODE_SEG
-ULONG
-TransferObject::GetIsoPacketLength(
-    ULONG isoPacket
-)
-{
-    PAGED_CODE();
-
-    ASSERT(m_urb != nullptr);
-
-    return m_urb->UrbIsochronousTransfer.IsoPacket[isoPacket].Length;
 }
 
 _Use_decl_annotations_
@@ -1503,6 +1468,13 @@ TransferObject::GetRecordedIsoPacketLength(
 )
 {
     PAGED_CODE();
+
+    ASSERT(isoPacket < ARRAYSIZE(m_isoPacketLength));
+
+    if (isoPacket >= ARRAYSIZE(m_isoPacketLength))
+    {
+        return 0;
+    }
 
     return m_isoPacketLength[isoPacket];
 }
@@ -1515,6 +1487,13 @@ TransferObject::GetTotalProcessedBytesSoFar(
 )
 {
     PAGED_CODE();
+
+    ASSERT(isoPacket < ARRAYSIZE(m_totalProcessedBytesSoFar));
+
+    if (isoPacket >= ARRAYSIZE(m_totalProcessedBytesSoFar))
+    {
+        return 0;
+    }
 
     return m_totalProcessedBytesSoFar[isoPacket];
 }

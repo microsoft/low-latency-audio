@@ -24,12 +24,14 @@ Environment:
 --*/
 
 #include "framework.h"
+#include <new>
 #include <devioctl.h>
 #include <initguid.h> // Guid definition
 #include <ks.h>
 #include <ksmedia.h>
 #include <timeapi.h>
 #include <math.h>
+#include <intsafe.h>
 #include <process.h>
 #include "ChannelName.h"
 #include "USBAsio.h"
@@ -136,7 +138,7 @@ CUSBAsio::CreateInstance(
     HRESULT * result
 )
 {
-    return (CUnknown *)new CUSBAsio(unknown, result);
+    return (CUnknown *)new (std::nothrow) CUSBAsio(unknown, result);
 }
 
 _Use_decl_annotations_
@@ -443,16 +445,16 @@ _Use_decl_annotations_
 ASIOError CUSBAsio::getChannels(ASIOInt32 * numInputChannels, ASIOInt32 * numOutputChannels)
 {
     info_print_(_T("getChannels\n"));
+    if (numInputChannels == nullptr || numOutputChannels == nullptr)
+    {
+        return ASE_InvalidParameter;
+    }
     if (m_usbDeviceHandle == INVALID_HANDLE_VALUE || m_inputLatency == 0 || m_outputLatency == 0)
     {
         *numInputChannels = 0;
         *numOutputChannels = 0;
         // No error is returned even if the hardware is unusable. -> Error handling policy changed: ASE_NotPresent is returned.
         return ASE_NotPresent;
-    }
-    if (numInputChannels == nullptr || numOutputChannels == nullptr)
-    {
-        return ASE_InvalidParameter;
     }
     {
         auto lockDevice = m_deviceInfoCS.lock();
@@ -658,24 +660,26 @@ ASIOError CUSBAsio::getClockSources(ASIOClockSource * clocks, ASIOInt32 * numSou
 {
     verbose_print_(_T("getClockSources\n"));
 
-    if (clocks == nullptr)
+    if ((clocks == nullptr) || (numSources == nullptr))
     {
+        return ASE_InvalidParameter;
+    }
+
+    const long numOfAllocatedArrayMembers = *numSources;
+    if (numOfAllocatedArrayMembers <= 0)
+    {
+        *numSources = 0;
         return ASE_InvalidParameter;
     }
     *clocks = {};
 
-    if (numSources == nullptr)
-    {
-        return ASE_InvalidParameter;
-    }
-    *numSources = 0;
-
-    if (m_usbDeviceHandle == INVALID_HANDLE_VALUE || m_inputLatency == 0 || m_outputLatency == 0)
+    if ((m_usbDeviceHandle == INVALID_HANDLE_VALUE) || (m_inputLatency == 0) || (m_outputLatency == 0))
     {
         // No error is returned even if the hardware is unusable. -> Error handling policy changed: ASE_NotPresent is returned.
+        *numSources = 0;
         return ASE_NotPresent;
     }
-    if (*numSources < (long)m_audioProperty.ClockSources)
+    if (numOfAllocatedArrayMembers < (long)m_audioProperty.ClockSources)
     {
         info_print_(_T("too small buffers. *NumSources %d, m_audioProperty.ClockSources %d.\n"), *numSources, m_audioProperty.ClockSources);
         // return ASE_InvalidParameter;
@@ -686,14 +690,15 @@ ASIOError CUSBAsio::getClockSources(ASIOClockSource * clocks, ASIOInt32 * numSou
         auto lockDevice = m_deviceInfoCS.lock();
         if (m_clockInfo == nullptr)
         {
+            *numSources = 0;
             return ASE_HWMalfunction;
         }
         UAC_GET_CLOCK_INFO_CONTEXT * clockInfo = m_clockInfo;
 
         long numDeviceClocks = clockInfo->NumClockSource;
-        if (*numSources < (long)clockInfo->NumClockSource)
+        if (numOfAllocatedArrayMembers < (long)clockInfo->NumClockSource)
         {
-            numDeviceClocks = *numSources;
+            numDeviceClocks = numOfAllocatedArrayMembers;
         }
 
         for (long i = 0; i < numDeviceClocks; ++i)
@@ -711,7 +716,7 @@ ASIOError CUSBAsio::getClockSources(ASIOClockSource * clocks, ASIOInt32 * numSou
             //
             _snprintf_s(clocks[i].name, CLOCK_SOURCE_NAME_LENGTH, _TRUNCATE, "%S", clockInfo->ClockSource[i].Name);
         }
-        *numSources = clockInfo->NumClockSource;
+        *numSources = numDeviceClocks;
     }
     return ASE_OK;
 }
@@ -729,10 +734,8 @@ ASIOError CUSBAsio::setClockSource(ASIOInt32 index)
     {
         auto lockClient = m_clientInfoCS.lock();
         auto lockDevice = m_deviceInfoCS.lock();
-        if (index < (long)m_audioProperty.ClockSources)
+        if ((index >= 0) && (index < (long)m_audioProperty.ClockSources))
         {
-            UAC_SET_CLOCK_SOURCE_CONTEXT context;
-            context.Index = index;
             if (SetClockSource(m_usbDeviceHandle, index))
             {
                 if (m_clockInfo != nullptr)
@@ -758,6 +761,11 @@ ASIOError CUSBAsio::getSamplePosition(ASIOSamples * samplePosition, ASIOTimeStam
 {
     // info_print_(_T("getSamplePosition\n"));
 
+    if (samplePosition == nullptr || timeStamp == nullptr)
+    {
+        return ASE_InvalidParameter;
+    }
+
     *samplePosition = {};
     *timeStamp = {};
 
@@ -765,10 +773,6 @@ ASIOError CUSBAsio::getSamplePosition(ASIOSamples * samplePosition, ASIOTimeStam
     {
         // No error is returned even if the hardware is unusable. -> Error handling policy changed: ASE_NotPresent is returned.
         return ASE_NotPresent;
-    }
-    if (samplePosition == nullptr || timeStamp == nullptr)
-    {
-        return ASE_InvalidParameter;
     }
     timeStamp->lo = m_theSystemTime.lo;
     timeStamp->hi = m_theSystemTime.hi;
@@ -874,7 +878,7 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, ASIOInt32 numCha
         info_print_(_T("createBuffers : device not ready.\n"));
         return ASE_NotPresent;
     }
-    if (bufferInfos == nullptr || callbacks == nullptr)
+    if ((bufferInfos == nullptr) || (callbacks == nullptr) || (numChannels <= 0))
     {
         return ASE_InvalidParameter;
     }
@@ -953,15 +957,15 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, ASIOInt32 numCha
                         error = ASE_InvalidMode;
                         return error;
                     }
-                    m_inMap[m_activeInputs] = info->channelNum;
-                    ++m_activeInputs;
-                    recChannelsMap |= 1ULL << info->channelNum;
-                    if (m_activeInputs > m_inAvailableChannels)
+                    if (((recChannelsMap & (1ULL << info->channelNum)) != 0) || (m_activeInputs >= m_inAvailableChannels))
                     {
-                        info_print_(_T("createBuffers : over channel.\n"));
+                        info_print_(_T("createBuffers : duplicate or over channel.\n"));
                         error = ASE_InvalidMode;
                         return error;
                     }
+                    m_inMap[m_activeInputs] = info->channelNum;
+                    ++m_activeInputs;
+                    recChannelsMap |= 1ULL << info->channelNum;
                 }
                 else
                 {
@@ -977,15 +981,15 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, ASIOInt32 numCha
                         error = ASE_InvalidMode;
                         return error;
                     }
-                    m_outMap[m_activeOutputs] = info->channelNum;
-                    ++m_activeOutputs;
-                    playChannelsMap |= 1ULL << info->channelNum;
-                    if (m_activeOutputs > m_outAvailableChannels)
+                    if (((playChannelsMap & (1ULL << info->channelNum)) != 0) || (m_activeOutputs >= m_outAvailableChannels))
                     {
-                        info_print_(_T("createBuffers : over channel.\n"));
+                        info_print_(_T("createBuffers : duplicate or over channel.\n"));
                         error = ASE_InvalidMode;
                         return error;
                     }
+                    m_outMap[m_activeOutputs] = info->channelNum;
+                    ++m_activeOutputs;
+                    playChannelsMap |= 1ULL << info->channelNum;
                 }
             }
 
@@ -1025,18 +1029,37 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, ASIOInt32 numCha
                 bytesPerSample = 2;
                 break;
             }
-            ULONG bufferSizeBytes = m_blockFrames;
-            bufferSizeBytes *= bytesPerSample;
 
-            ULONG playSize = sizeof(UAC_ASIO_PLAY_BUFFER_HEADER) + m_outAvailableChannels * bufferSizeBytes * 2;
-            ULONG recSize = sizeof(UAC_ASIO_REC_BUFFER_HEADER) + m_inAvailableChannels * bufferSizeBytes * 2;
+            ULONG blockFrames = 0, bufferSizeBytes = 0, playDataSize = 0, recDataSize = 0;
+            ULONG playSize = 0, recSize = 0, playAllocSize = 0;
 
-            m_driverPlayBufferWithKsProperty = new UCHAR[sizeof(KSPROPERTY) + playSize];
+            // bufferSizeBytes = m_blockFrames * bytesPerSample;
+            // playSize = sizeof(UAC_ASIO_PLAY_BUFFER_HEADER) + m_outAvailableChannels * bufferSizeBytes * 2;
+            // recSize = sizeof(UAC_ASIO_REC_BUFFER_HEADER) + m_inAvailableChannels * bufferSizeBytes * 2;
+            // playAllocSize = sizeof(KSPROPERTY) + playSize;
+            // playDataSize = m_outAvailableChannels * bufferSizeBytes * 2;
+            if (m_blockFrames <= 0 ||
+                FAILED(LongToULong(m_blockFrames, &blockFrames)) ||
+                FAILED(ULongMult(blockFrames, bytesPerSample, &bufferSizeBytes)) ||
+                FAILED(ULongMult(m_outAvailableChannels, bufferSizeBytes, &playDataSize)) ||
+                FAILED(ULongMult(playDataSize, 2, &playDataSize)) ||
+                FAILED(ULongAdd(sizeof(UAC_ASIO_PLAY_BUFFER_HEADER), playDataSize, &playSize)) ||
+                FAILED(ULongAdd(sizeof(KSPROPERTY), playSize, &playAllocSize)) ||
+                FAILED(ULongMult(m_inAvailableChannels, bufferSizeBytes, &recDataSize)) ||
+                FAILED(ULongMult(recDataSize, 2, &recDataSize)) ||
+                FAILED(ULongAdd(sizeof(UAC_ASIO_REC_BUFFER_HEADER), recDataSize, &recSize)))
+            {
+                info_print_(_T("createBuffers : buffer size overflow.\n"));
+                error = ASE_InvalidMode;
+                return error;
+            }
+
+            m_driverPlayBufferWithKsProperty = new (std::nothrow) UCHAR[playAllocSize];
             m_driverPlayBuffer = (m_driverPlayBufferWithKsProperty != nullptr) ? &(m_driverPlayBufferWithKsProperty[sizeof(KSPROPERTY)]) : nullptr;
             {
                 auto lockRecBuffer = m_recBufferCS.lock();
                 callDisposeBuffers = true;
-                m_driverRecBuffer = new UCHAR[recSize];
+                m_driverRecBuffer = new (std::nothrow) UCHAR[recSize];
                 if (m_driverPlayBuffer == nullptr || m_driverRecBuffer == nullptr)
                 {
                     info_print_(_T("createBuffers : insufficient resources.\n"));
@@ -1051,7 +1074,7 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, ASIOInt32 numCha
 
                 if (m_audioProperty.CurrentSampleFormat != UACSampleFormat::UAC_SAMPLE_FORMAT_PCM)
                 {
-                    FillMemory((void *)(m_driverPlayBuffer + sizeof(UAC_ASIO_PLAY_BUFFER_HEADER)), m_outAvailableChannels * bufferSizeBytes * 2, DSD_ZERO_BYTE);
+                    FillMemory((void *)(m_driverPlayBuffer + sizeof(UAC_ASIO_PLAY_BUFFER_HEADER)), playDataSize, DSD_ZERO_BYTE);
                 }
 
                 m_playReadyPosition = 0LL;
@@ -1605,7 +1628,7 @@ bool CUSBAsio::GetDesiredPath()
         return isSuccess;
     }
 
-    m_desiredPath = new TCHAR[MAX_PATH];
+    m_desiredPath = new (std::nothrow) TCHAR[MAX_PATH];
 
     if (m_desiredPath == nullptr)
     {
@@ -1944,9 +1967,8 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
         double dueTime;
     } ASIO_STATISTICS, *PASIO_STATISTICS;
 
-    PASIO_STATISTICS stats = new ASIO_STATISTICS[statsSize];
-
-    LARGE_INTEGER performanceFreq = {0};
+    PASIO_STATISTICS stats = new (std::nothrow) ASIO_STATISTICS[statsSize];
+    LARGE_INTEGER    performanceFreq = {0};
     QueryPerformanceFrequency(&performanceFreq);
 
     ULONGLONG lastAsioCallbackPC = {0};
@@ -2064,7 +2086,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
 
                         double measuredPeriod = (double)((currentPC.QuadPart - lastAsioCallbackPC) * 1000000) / (double)(performanceFreq.QuadPart);
 
-                        if (lastAsioCallbackPC != 0 && statsPos < statsSize)
+                        if ((lastAsioCallbackPC != 0) && (statsPos < statsSize) && (stats != nullptr))
                         {
                             stats[statsPos].dueTime = measuredPeriod;
                             ++statsPos;
@@ -2146,7 +2168,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
     } while (!done);
     info_print_(_T("exiting worker thread...\n"));
 #ifdef ASIO_THREAD_STATISTICS
-    if (statsPos != 0)
+    if ((statsPos != 0) && (stats != nullptr))
     {
         double dueTimeTotal = 0;
         for (ULONG i = 0; i < statsPos; ++i)
@@ -2175,7 +2197,10 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
 #endif
         info_print_(_T("- ASIO Callback %5u(times), DueTime Calc %5d(us), Avg %5d(us), Stddev %5d(us), Max %5d(us), Min %5d(us)\n"), statsPos, (LONG)idealPeriod, (LONG)dueTimeAvg, (LONG)dueTimeStddev, (LONG)dueTimeMax, (LONG)dueTimeMin);
     }
-    delete[] stats;
+    if (stats != nullptr)
+    {
+        delete[] stats;
+    }
 #endif
     InterlockedDecrement(&g_WorkerThread);
     return 0;
