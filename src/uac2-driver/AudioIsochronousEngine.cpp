@@ -1010,6 +1010,12 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
     {
         if (interfaceAndPipe[index]->MaximumTransferSize != 0)
         {
+            if (interfaceAndPipe[index]->Pipe == nullptr)
+            {
+                status = STATUS_INVALID_DEVICE_STATE;
+                TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Pipe is not set");
+                break;
+            }
             if (m_deviceContext->IsDeviceSuperSpeed && m_deviceContext->SuperSpeedCompatible)
             {
                 status = InitializePipeContextForSuperSpeedDevice(interfaceAndPipe[index]->UsbInterface, interfaceAndPipe[index]->SelectedAlternateSetting, interfaceAndPipe[index]->Pipe);
