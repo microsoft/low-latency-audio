@@ -874,7 +874,11 @@ AudioIsochronousEngine::SetPipeInformation()
                         m_feedbackInterfaceAndPipe.UsbInterface = m_outputInterfaceAndPipe.UsbInterface;
                         m_feedbackInterfaceAndPipe.SelectedAlternateSetting = m_outputInterfaceAndPipe.SelectedAlternateSetting;
                         m_feedbackInterfaceAndPipe.NumberConfiguredPipes = m_outputInterfaceAndPipe.NumberConfiguredPipes;
-                        m_feedbackInterfaceAndPipe.MaximumTransferSize = m_outputInterfaceAndPipe.MaximumTransferSize;
+                        // The feedback buffer is allocated from the feedback endpoint's packet size (see ContiguousMemory::Allocate),
+                        // so its transfer size must not be taken over from the output pipe. With high-bandwidth output endpoints
+                        // (wMaxPacketSize > 1024) the output size exceeds the feedback buffer and the MDL built over it would
+                        // describe memory beyond the allocation.
+                        m_feedbackInterfaceAndPipe.MaximumTransferSize = pipeInfo.MaximumPacketSize * UAC_MAX_CLASSIC_FRAMES_PER_IRP * m_deviceContext->FramesPerMs;
                         m_feedbackInterfaceAndPipe.Pipe = pipe;
                         m_feedbackInterfaceAndPipe.PipeInfo = pipeInfo;
                         PPIPE_CONTEXT pipeContext = GetPipeContext(pipe);
@@ -1184,6 +1188,16 @@ NTSTATUS AudioIsochronousEngine::StartTransfer(
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "num packets = %u, Classic frames per irp = %u, frames per ms = %u", numIsoPackets, m_audioStreamPropertySet.ClassicFramesPerIrp, m_deviceContext->FramesPerMs);
+
+    // The data buffer MDL is built over maxXferSize bytes, so it must never exceed the memory allocated for this
+    // direction. If the pipe and packet sizes are inconsistent, fail the stream start instead of describing memory
+    // past the end of the buffer.
+    if (maxXferSize > m_contiguousMemory->GetSize(direction))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "maxXferSize %u exceeds buffer size %u (direction %u), stream start rejected", maxXferSize, m_contiguousMemory->GetSize(direction), static_cast<ULONG>(direction));
+        status = STATUS_INVALID_BUFFER_SIZE;
+        goto StartTransfer_Exit;
+    }
 
     TransferObject * transferObject = streamObject->GetTransferObject(index, direction);
     IF_TRUE_ACTION_JUMP(transferObject != nullptr, status = STATUS_INVALID_DEVICE_STATE, StartTransfer_Exit);
