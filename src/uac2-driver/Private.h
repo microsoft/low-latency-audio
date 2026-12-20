@@ -538,6 +538,8 @@ EVT_WDF_DEVICE_CONTEXT_CLEANUP Codec_EvtPinContextCleanup;
 PAGED_CODE_SEG
 NTSTATUS
 Codec_AllocateSupportedFormats(
+    _In_ AudioIsochronousEngine *    AudioIsochronousEngine,
+    _In_ bool                        IsInput,
     _In_ WDFDEVICE                   Device,
     _In_ ACXPIN                      Pin,
     _In_ ACXCIRCUIT                  Circuit,
