@@ -1899,8 +1899,12 @@ void StreamObject::MixingEngineThreadMain(
 
                 if (handleAsioBuffer && hasInputIsochronousInterface)
                 {
-                    LONG asioRemainSamples = (LONG)((m_asioReadyPosition + m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod()) - m_inputAsioBufferedPosition);
-                    LONG asioRemainBytes = asioRemainSamples * m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock;
+                    //
+                    // The ready position comes from the ASIO client, so it can be far ahead of the buffered position.
+                    // Compute in 64 bits so the values can't wrap; they are only narrowed below when smaller than the packet.
+                    //
+                    LONGLONG asioRemainSamples = (m_asioReadyPosition + m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod()) - m_inputAsioBufferedPosition;
+                    LONGLONG asioRemainBytes = asioRemainSamples * (LONGLONG)m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock;
 
                     // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - asio remain samples %d, asio ready position %lld, asio buffer period %u, asio buffered position out %lld, in %lld", asioRemainSamples, m_asioReadyPosition, m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod(), m_outputAsioBufferedPosition, m_inputAsioBufferedPosition);
                     if (asioRemainSamples <= 0)
@@ -1909,17 +1913,17 @@ void StreamObject::MixingEngineThreadMain(
                         inLoopExitReason = PacketLoopReason::ExitLoopNoMoreAsioBuffers;
                         break;
                     }
-                    if (asioRemainBytes < (LONG)m_inputBuffers[inBuffersCount].Length)
+                    if (asioRemainBytes < (LONGLONG)m_inputBuffers[inBuffersCount].Length)
                     {
                         // ASIO buffer boundary reached
                         inRemainder.Irp = m_inputBuffers[inBuffersCount].Irp;
                         inRemainder.Packet = m_inputBuffers[inBuffersCount].Packet;
                         inRemainder.PacketId = m_inputBuffers[inBuffersCount].PacketId;
-                        inRemainder.Length = m_inputBuffers[inBuffersCount].Length - asioRemainBytes;
+                        inRemainder.Length = m_inputBuffers[inBuffersCount].Length - (ULONG)asioRemainBytes;
                         inRemainder.Buffer = m_inputBuffers[inBuffersCount].Buffer;
                         inRemainder.TransferObject = m_inputBuffers[inBuffersCount].TransferObject;
-                        inRemainder.Offset = asioRemainBytes;
-                        m_inputBuffers[inBuffersCount].Length = asioRemainBytes;
+                        inRemainder.Offset = (ULONG)asioRemainBytes;
+                        m_inputBuffers[inBuffersCount].Length = (ULONG)asioRemainBytes;
                     }
                     else
                     {
@@ -2032,7 +2036,8 @@ void StreamObject::MixingEngineThreadMain(
 
                 if (handleAsioBuffer && hasOutputIsochronousInterface)
                 {
-                    LONG asioRemain = (LONG)((playReadyPosition - m_outputAsioBufferedPosition) * m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock);
+                    // Computed in 64 bits for the same reason as asioRemainBytes on the input side.
+                    LONGLONG asioRemain = (playReadyPosition - m_outputAsioBufferedPosition) * (LONGLONG)m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;
                     {
                         if (asioRemain <= 0)
                         {
@@ -2040,17 +2045,17 @@ void StreamObject::MixingEngineThreadMain(
                             outLoopExitReason = PacketLoopReason::ExitLoopNoMoreAsioBuffers;
                             break;
                         }
-                        if (asioRemain < (LONG)m_outputBuffers[outBuffersCount].Length)
+                        if (asioRemain < (LONGLONG)m_outputBuffers[outBuffersCount].Length)
                         {
                             // ASIO buffer boundary reached
                             outRemainder.Irp = m_outputBuffers[outBuffersCount].Irp;
                             outRemainder.Packet = m_outputBuffers[outBuffersCount].Packet;
                             outRemainder.PacketId = m_outputBuffers[outBuffersCount].PacketId;
-                            outRemainder.Length = m_outputBuffers[outBuffersCount].Length - asioRemain;
+                            outRemainder.Length = m_outputBuffers[outBuffersCount].Length - (ULONG)asioRemain;
                             outRemainder.Buffer = m_outputBuffers[outBuffersCount].Buffer;
                             outRemainder.TransferObject = m_outputBuffers[outBuffersCount].TransferObject;
-                            outRemainder.Offset = asioRemain;
-                            m_outputBuffers[outBuffersCount].Length = asioRemain;
+                            outRemainder.Offset = (ULONG)asioRemain;
+                            m_outputBuffers[outBuffersCount].Length = (ULONG)asioRemain;
                         }
                         else
                         {

@@ -4265,7 +4265,8 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
         //
         // When using ASIO, the maximum bit depth is used independently for input and output.
         //
-        status = ActivateAudioInterface(m_audioStreamPropertySet.AudioProperty.SampleRate, desiredFormatType, desiredFormat, inputBytesPerSample, inputValidBitsPerSample, outputBytesPerSample, outputValidBitsPerSample);
+        status = ActivateAudioInterfaceWithStreamStopped(m_audioStreamPropertySet.AudioProperty.SampleRate, desiredFormatType, desiredFormat, inputBytesPerSample, inputValidBitsPerSample, outputBytesPerSample, outputValidBitsPerSample);
+        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
         if (fileObject != nullptr)
         {
@@ -4502,6 +4503,12 @@ NTSTATUS AudioIsochronousEngine::ReleaseAsioOwnership(
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
         //
+        // FileCleanup only cleans up for the current owner, so the ASIO stream and buffers must be released here.
+        // Otherwise the user buffers stay locked after the process exits.
+        //
+        ReleaseAsioResources();
+
+        //
         // Ownership is released before restoring the audio interface state. Subsequent restoration failures do not transfer ownership back to the previous file object.
         //
         if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT))) && (m_audioStreamPropertySet.SampleFormatBackup != m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat))
@@ -4557,7 +4564,7 @@ NTSTATUS AudioIsochronousEngine::ReleaseAsioOwnership(
                 status = m_usbAudioStreamInterfaceGroup->GetMaxSupportedValidBitsPerSample(false, desiredFormatType, desiredFormat, outputBytesPerSample, outputValidBitsPerSample);
                 IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
             }
-            status = ActivateAudioInterface(m_audioStreamPropertySet.AudioProperty.SampleRate, desiredFormatType, desiredFormat, inputBytesPerSample, inputValidBitsPerSample, outputBytesPerSample, outputValidBitsPerSample);
+            status = ActivateAudioInterfaceWithStreamStopped(m_audioStreamPropertySet.AudioProperty.SampleRate, desiredFormatType, desiredFormat, inputBytesPerSample, inputValidBitsPerSample, outputBytesPerSample, outputValidBitsPerSample);
             IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
             if (m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface() && (outputDataFormatBeforeChange != nullptr))
@@ -4811,21 +4818,107 @@ NTSTATUS AudioIsochronousEngine::FileCleanup(
     AcquireStreamWaitLock();
     if (fileObject == m_asioOwner)
     {
-        StopIsoStream();
-
-        AcquireAsioWaitLock();
-        if (m_asioBufferObject != nullptr)
-        {
-            status = m_asioBufferObject->UnsetBuffer();
-            delete m_asioBufferObject;
-            m_asioBufferObject = nullptr;
-        }
-        ReleaseAsioWaitLock();
+        status = ReleaseAsioResources();
 
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "clear asio owner");
         m_asioOwner = nullptr;
     }
     ReleaseStreamWaitLock();
+
+    return status;
+}
+
+PAGED_CODE_SEG
+_Use_decl_annotations_
+NTSTATUS AudioIsochronousEngine::ReleaseAsioResources()
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    PAGED_CODE();
+
+    //
+    // The caller holds StreamWaitLock. The ASIO start count is cleared because the owner is going away
+    // and will not send StopAsioStream. The stream keeps running if WDM audio is still using it.
+    //
+    InterlockedExchange(&m_startCounterAsio, 0);
+    if (m_startCounterWdmAudio == 0)
+    {
+        StopIsoStream();
+    }
+
+    AcquireAsioWaitLock();
+    if (m_asioBufferObject != nullptr)
+    {
+        status = m_asioBufferObject->UnsetBuffer();
+        delete m_asioBufferObject;
+        m_asioBufferObject = nullptr;
+    }
+    ReleaseAsioWaitLock();
+
+    return status;
+}
+
+PAGED_CODE_SEG
+_Use_decl_annotations_
+NTSTATUS AudioIsochronousEngine::ActivateAudioInterfaceWithStreamStopped(
+    ULONG desiredSampleRate,
+    ULONG desiredFormatType,
+    ULONG desiredFormat,
+    ULONG desiredBytesPerSampleIn,
+    ULONG desiredValidBitsPerSampleIn,
+    ULONG desiredBytesPerSampleOut,
+    ULONG desiredValidBitsPerSampleOut
+)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    PAGED_CODE();
+
+    //
+    // The caller holds StreamWaitLock. ActivateAudioInterface changes the stream format, pipe
+    // information and channel map, which the running stream uses, so stop the stream first
+    // and restart it afterwards, the same way ChangeSampleRate does.
+    //
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
+    if (m_streamObject != nullptr)
+    {
+        if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
+        {
+            StopIsoStream();
+        }
+    }
+
+    //
+    // Save the current format, so that it can be restored and the stream restarted if the new format can't be activated.
+    // Otherwise a WDM stream that is still counted as running would stay stopped.
+    //
+    ULONG       previousFormatType = NS_USBAudio0200::FORMAT_TYPE_I;
+    ULONG       previousFormat = NS_USBAudio0200::PCM;
+    const ULONG previousSampleRate = m_audioStreamPropertySet.AudioProperty.SampleRate;
+    const ULONG previousBytesPerSampleIn = m_audioStreamPropertySet.InputProperty.BytesPerSample;
+    const ULONG previousValidBitsPerSampleIn = m_audioStreamPropertySet.InputProperty.ValidBitsPerSample;
+    const ULONG previousBytesPerSampleOut = m_audioStreamPropertySet.OutputProperty.BytesPerSample;
+    const ULONG previousValidBitsPerSampleOut = m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample;
+    NTSTATUS    previousFormatStatus = USBAudioDataFormat::ConvertFormatToSampleFormat(m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat, previousFormatType, previousFormat);
+
+    status = ActivateAudioInterface(desiredSampleRate, desiredFormatType, desiredFormat, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+    bool restartStream = NT_SUCCESS(status);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! ActivateAudioInterface failed %!STATUS!, restoring the previous format", status);
+        if (NT_SUCCESS(previousFormatStatus))
+        {
+            restartStream = NT_SUCCESS(ActivateAudioInterface(previousSampleRate, previousFormatType, previousFormat, previousBytesPerSampleIn, previousValidBitsPerSampleIn, previousBytesPerSampleOut, previousValidBitsPerSampleOut));
+        }
+    }
+    if (restartStream)
+    {
+        if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
+        {
+            StartIsoStream();
+        }
+    }
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
 
     return status;
 }
