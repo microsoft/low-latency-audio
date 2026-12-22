@@ -196,7 +196,7 @@ class CUSBAsio : public IASIO, public CUnknown
     bool                          m_isRequireAsioReset{false};
     bool                          m_isDropoutDetectionSetting{true};
     bool                          m_isSupportDropoutDetection{false};
-    bool                          m_isRequireReportDropout{false};
+    LONG                          m_isRequireReportDropout{FALSE};
     bool                          m_isRequireLatencyChange{false};
     LONG                          m_outputReadyBlock{0};
     HANDLE                        m_usbDeviceHandle{INVALID_HANDLE_VALUE};
