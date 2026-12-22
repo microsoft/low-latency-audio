@@ -516,7 +516,7 @@ Return Value:
             //
             RETURN_NTSTATUS_IF_FAILED(Codec_AddAudioDummyJackToBridgePin(pins[index * CodecCapturePinCount + CodecCaptureBridgePin]));
 
-            RETURN_NTSTATUS_IF_FAILED(Codec_AllocateSupportedFormats(Device, pins[index * CodecCapturePinCount + CodecCaptureHostPin], circuit, SupportedSampleRate, numOfChannelsPerDevice, usbAudioDataFormatManager));
+            RETURN_NTSTATUS_IF_FAILED(Codec_AllocateSupportedFormats(AudioIsochronousEngine, true, Device, pins[index * CodecCapturePinCount + CodecCaptureHostPin], circuit, SupportedSampleRate, numOfChannelsPerDevice, usbAudioDataFormatManager));
         }
 
         //

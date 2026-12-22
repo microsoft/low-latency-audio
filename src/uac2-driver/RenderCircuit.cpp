@@ -676,7 +676,7 @@ Return Value:
 
             if (AudioIsochronousEngine->HasOutputIsochronousInterface())
             {
-                RETURN_NTSTATUS_IF_FAILED(Codec_AllocateSupportedFormats(Device, pins[index * CodecRenderPinCount + CodecRenderHostPin], circuit, SupportedSampleRate, numOfChannelsPerDevice, usbAudioDataFormatManager));
+                RETURN_NTSTATUS_IF_FAILED(Codec_AllocateSupportedFormats(AudioIsochronousEngine, false, Device, pins[index * CodecRenderPinCount + CodecRenderHostPin], circuit, SupportedSampleRate, numOfChannelsPerDevice, usbAudioDataFormatManager));
             }
         }
 
