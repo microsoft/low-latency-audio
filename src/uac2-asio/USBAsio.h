@@ -162,7 +162,7 @@ class CUSBAsio : public IASIO, public CUnknown
 
   private:
     bool         InputOpen();
-    void         ThreadStart();
+    bool         ThreadStart();
     void         ThreadStop();
     void         BufferSwitchX();
     static ULONG GetSupportedSampleFormats();
