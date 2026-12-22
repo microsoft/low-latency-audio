@@ -5058,7 +5058,9 @@ bool USBAudio2ControlInterface::InterlockedGetUpdatedEntity(
     PAGED_CODE();
 
     entityID = 0;
-    for (ULONG arrayIndex = 0; arrayIndex < (sizeof(bitmap) / sizeof(bitmap[0])); arrayIndex++)
+    // bitmap is a pointer here, so sizeof(bitmap) cannot be used for the element count.
+    constexpr ULONG c_bitmapCount = 8;
+    for (ULONG arrayIndex = 0; arrayIndex < c_bitmapCount; arrayIndex++)
     {
         if (InterlockedCompareExchange((volatile LONG *)&(bitmap[arrayIndex]), 0, 0))
         {

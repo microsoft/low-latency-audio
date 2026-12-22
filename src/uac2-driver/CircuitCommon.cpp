@@ -262,7 +262,8 @@ Return Value:
     RETURN_NTSTATUS_IF_FAILED(pinContext->AudioIsochronousEngine->GetChannelName(pinContext->ChannelNames, pinContext->Channel, memory, channelName));
     RtlInitUnicodeString(&retrievedName, channelName);
 
-    *Name = retrievedName;
+    // ACX owns Name->Buffer (MAX_PATH WCHARs), so copy into it before the name memory is freed.
+    status = RtlUnicodeStringCopy(Name, &retrievedName);
 
     WdfObjectDelete(memory);
     memory = nullptr;
