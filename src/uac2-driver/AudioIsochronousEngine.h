@@ -450,8 +450,9 @@ class AudioIsochronousEngine
     PAGED_CODE_SEG
     NTSTATUS
     StreamReleaseHardware(
-        _In_ bool  isInput,
-        _In_ ULONG deviceIndex
+        _In_ bool            isInput,
+        _In_ ULONG           deviceIndex,
+        _In_ CStreamEngine * streamEngine
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
