@@ -404,6 +404,17 @@ ASIOError CUSBAsio::start()
 
     if (m_callbacks)
     {
+        // Do not let a reentrant call during priming wait for its own worker.
+        if (m_startPending.exchange(true))
+        {
+            return ASE_InvalidMode;
+        }
+        auto finishStart = wil::scope_exit([this]() { m_startPending = false; });
+        if (m_isStarted)
+        {
+            return ASE_InvalidMode;
+        }
+        m_errorMessage[0] = 0;
         m_samplePosition = 0;
         m_theSystemTime.lo = m_theSystemTime.hi = 0;
         m_toggle = 0;
@@ -428,6 +439,10 @@ ASIOError CUSBAsio::start()
 ASIOError CUSBAsio::stop()
 {
     info_print_(_T("stop\n"));
+    if (m_startPending)
+    {
+        return ASE_InvalidMode;
+    }
 
     if (m_usbDeviceHandle == INVALID_HANDLE_VALUE || m_inputLatency == 0 || m_outputLatency == 0)
     {
@@ -1204,6 +1219,10 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, ASIOInt32 numCha
 ASIOError CUSBAsio::disposeBuffers()
 {
     info_print_(_T("disposeBuffers\n"));
+    if (m_startPending)
+    {
+        return ASE_InvalidMode;
+    }
     BOOL result;
 
     if (m_usbDeviceHandle == INVALID_HANDLE_VALUE || m_inputLatency == 0 || m_outputLatency == 0)
@@ -1911,6 +1930,11 @@ unsigned int __stdcall CUSBAsio::AsioResetThread(void * param)
 
 bool CUSBAsio::ThreadStart()
 {
+    m_streamStarted.reset(CreateEvent(nullptr, FALSE, FALSE, nullptr));
+    if (!m_streamStarted)
+    {
+        return false;
+    }
     ResetEvent(m_stopEvent);
     auto beginThreadResult = _beginthreadex(nullptr, 0, WorkerThread, this, 0, nullptr);
     m_workerThread = (HANDLE)beginThreadResult;
@@ -1923,7 +1947,19 @@ bool CUSBAsio::ThreadStart()
         SetThreadPriority(m_workerThread, THREAD_PRIORITY_TIME_CRITICAL);
         info_print_(_T("call SetThreadPriority %d.\n"), THREAD_PRIORITY_TIME_CRITICAL);
     }
-    return true;
+    // The worker primes both buffers before it tries to start the USB stream.
+    HANDLE startup[] = {m_streamStarted.get(), m_workerThread};
+    DWORD status = WaitForMultipleObjects(ARRAYSIZE(startup), startup, FALSE, INFINITE);
+    if (status == WAIT_OBJECT_0)
+    {
+        return true;
+    }
+    ThreadStop();
+    if (status == WAIT_FAILED)
+    {
+        StopAsioStream(m_usbDeviceHandle);
+    }
+    return false;
 }
 
 void CUSBAsio::ThreadStop()
@@ -2011,13 +2047,23 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
 
     self->BufferSwitch();
 
-    StartAsioStream(self->m_usbDeviceHandle);
+    if (!StartAsioStream(self->m_usbDeviceHandle))
+    {
+        const DWORD error = GetLastError();
+        _stprintf_s(self->m_errorMessage, ERROR_MESSAGE_LENGTH, _T("StartAsioStream: %lu"), error);
+        done = true;
+    }
+    else if (!SetEvent(self->m_streamStarted.get()))
+    {
+        StopAsioStream(self->m_usbDeviceHandle);
+        done = true;
+    }
 
     DWORD timeout = NOTIFICATION_TIMEOUT;
 
     recHdr->CallbackRemain = 0;
 
-    do
+    while (!done)
     {
         bool setAsioResetEvent = false;
         status = WaitForMultipleObjects(sizeof(handlesForWait) / sizeof(handlesForWait[0]), handlesForWait, FALSE, timeout);
@@ -2174,7 +2220,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
         {
             SetEvent(self->m_asioResetEvent);
         }
-    } while (!done);
+    }
     info_print_(_T("exiting worker thread...\n"));
 #ifdef ASIO_THREAD_STATISTICS
     if ((statsPos != 0) && (stats != nullptr))

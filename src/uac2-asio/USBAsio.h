@@ -38,6 +38,7 @@ Environment:
 #include "iasiodrv.h"
 #include "UAC_User.h"
 
+#include <atomic>
 #include <cstdint>
 #include <type_traits>
 
@@ -218,6 +219,8 @@ class CUSBAsio : public IASIO, public CUnknown
     HANDLE                        m_deviceReadyEvent{nullptr};
     HANDLE                        m_stopEvent{nullptr};
     HANDLE                        m_workerThread{nullptr};
+    wil::unique_handle            m_streamStarted;
+    std::atomic<bool>             m_startPending{false};
     LONG                          m_threadPriority{-2};
     HANDLE                        m_asioResetEvent{nullptr};
     HANDLE                        m_terminateAsioResetEvent{nullptr};
