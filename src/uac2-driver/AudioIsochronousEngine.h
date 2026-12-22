@@ -961,6 +961,24 @@ class AudioIsochronousEngine
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
+    _Requires_lock_held_(m_streamWaitLock)
+    NTSTATUS ReleaseAsioResources();
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    _Requires_lock_held_(m_streamWaitLock)
+    _Success_(NT_SUCCESS(return))
+    NTSTATUS ActivateAudioInterfaceWithStreamStopped(
+        _In_ ULONG desiredSampleRate,
+        _In_ ULONG desiredFormatType,
+        _In_ ULONG desiredFormat,
+        _In_ ULONG desiredBytesPerSampleIn,
+        _In_ ULONG desiredValidBitsPerSampleIn,
+        _In_ ULONG desiredBytesPerSampleOut,
+        _In_ ULONG desiredValidBitsPerSampleOut
+    );
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
     NTSTATUS NotifyAllPinsDataFormatChange(
         _In_ bool          isInput,
         _In_ ACXDATAFORMAT dataFormatBeforeChange,
