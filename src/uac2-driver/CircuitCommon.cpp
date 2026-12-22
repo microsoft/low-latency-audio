@@ -1530,6 +1530,8 @@ NTSTATUS Codec_CreateRenderPin(
     ACX_PIN_CONFIG_INIT(&pinCfg);
     pinCfg.Id = Id;
     pinCfg.Type = AcxPinTypeSink;
+    // The driver keeps one stream per endpoint, so the audio engine must reuse the open stream instead of adding one.
+    pinCfg.MaxStreams = 1;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &KSCATEGORY_AUDIO;
 
@@ -1671,6 +1673,8 @@ NTSTATUS Codec_CreateCaptureStreamingPin(
     ACX_PIN_CONFIG_INIT(&pinCfg);
     pinCfg.Id = Id;
     pinCfg.Type = AcxPinTypeSource;
+    // The driver keeps one stream per endpoint, so the audio engine must reuse the open stream instead of adding one.
+    pinCfg.MaxStreams = 1;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &KSCATEGORY_AUDIO;
 
@@ -1802,6 +1806,8 @@ NTSTATUS Codec_CreateRenderHostPin(
     ACX_PIN_CONFIG_INIT(&pinCfg);
     pinCfg.Id = PinID;
     pinCfg.Type = AcxPinTypeSink;
+    // The driver keeps one stream per endpoint, so the audio engine must reuse the open stream instead of adding one.
+    pinCfg.MaxStreams = 1;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &KSCATEGORY_AUDIO;
 
@@ -1978,6 +1984,8 @@ NTSTATUS Codec_CreateCaptureHostPin(
     ACX_PIN_CONFIG_INIT(&pinCfg);
     pinCfg.Id = PinID;
     pinCfg.Type = AcxPinTypeSource;
+    // The driver keeps one stream per endpoint, so the audio engine must reuse the open stream instead of adding one.
+    pinCfg.MaxStreams = 1;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &KSCATEGORY_AUDIO;
 
