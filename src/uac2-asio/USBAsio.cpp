@@ -244,8 +244,6 @@ CUSBAsio::CUSBAsio(
     m_asioResetEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
     m_terminateAsioResetEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 
-    m_outputReadyBlockEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-
     auto beginThreadResult = _beginthreadex(nullptr, 0, AsioResetThread, this, 0, nullptr);
     ;
     if (beginThreadResult <= 0)
@@ -318,10 +316,6 @@ CUSBAsio::~CUSBAsio()
     if (m_stopEvent != nullptr)
     {
         CloseHandle(m_stopEvent);
-    }
-    if (m_outputReadyBlockEvent != nullptr)
-    {
-        CloseHandle(m_outputReadyBlockEvent);
     }
 
     InterlockedDecrement(&g_Instance);
@@ -1078,6 +1072,7 @@ ASIOError CUSBAsio::createBuffers(ASIOBufferInfo * bufferInfos, ASIOInt32 numCha
                 }
 
                 m_playReadyPosition = 0LL;
+                m_outputReadySeen = false;
 
                 m_activeInputs = 0;
                 m_activeOutputs = 0;
@@ -1439,9 +1434,8 @@ ASIOError CUSBAsio::outputReady()
         InterlockedOr((LONG *)&recHdr->OutputReady, toInt(UserThreadStatuses::OutputReady));
         recHdr->PlayReadyPosition = m_playReadyPosition;
     }
+    m_outputReadySeen = true;
     SetEvent(m_outputReadyEvent);
-    SetEvent(m_outputReadyBlockEvent);
-    InterlockedOr(&m_outputReadyBlock, 1);
     return ASE_OK;
 }
 
@@ -2058,14 +2052,8 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
                 // To prevent "Ableton Live" from hanging, callbacks will be processed even after a reset request.
                 recHdr->DeviceStatus &= ~((ULONG)toInt(DeviceStatuses::ResetRequired));
             }
-            if (self->m_outputReadyBlock)
-            {
-                if (WaitForSingleObject(&self->m_outputReadyBlockEvent, NOTIFICATION_TIMEOUT) == WAIT_TIMEOUT)
-                {
-                    done = true;
-                    break;
-                }
-            }
+            // The host may miss OutputReady under load. Keep issuing callbacks
+            // at the device cadence even when the previous block was late.
             {
                 LONG positionDiff = (LONG)(curHdr.RecBufferPosition - prevHdr.RecBufferPosition);
                 LONG iteration = positionDiff / self->m_blockFrames;
@@ -2118,7 +2106,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
                     {
                         auto lockRecBuffer = self->m_recBufferCS.lock();
                         outputReady = InterlockedExchange(&recHdr->OutputReady, toInt(UserThreadStatuses::BufferStart) | toInt(UserThreadStatuses::BufferEnd) | toInt(UserThreadStatuses::OutputReady));
-                        if (self->m_outputReadyBlock && (!(outputReady & toInt(UserThreadStatuses::OutputReady))) && (outputReady & toInt(UserThreadStatuses::BufferStart)))
+                        if (self->m_outputReadySeen && (!(outputReady & toInt(UserThreadStatuses::OutputReady))) && (outputReady & toInt(UserThreadStatuses::BufferStart)))
                         {
                             InterlockedOr(&recHdr->OutputReady, toInt(UserThreadStatuses::OutputReadyDelay));
                             SetEvent(self->m_outputReadyEvent);
