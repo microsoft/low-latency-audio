@@ -1916,6 +1916,7 @@ bool CUSBAsio::ThreadStart()
     m_workerThread = (HANDLE)beginThreadResult;
     if (m_workerThread == nullptr)
     {
+        _tcscpy_s(m_errorMessage, ERROR_MESSAGE_LENGTH, _T("Could not create the ASIO audio thread."));
         return false;
     }
     if (m_threadPriority == -2)
