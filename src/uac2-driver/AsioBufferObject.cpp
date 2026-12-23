@@ -1010,6 +1010,39 @@ void AsioBufferObject::SetReady()
 
 _Use_decl_annotations_
 PAGED_CODE_SEG
+void AsioBufferObject::ClearReady()
+{
+    PAGED_CODE();
+
+    m_isReady = false;
+}
+
+_Use_decl_annotations_
+PAGED_CODE_SEG
+void AsioBufferObject::ResetPositions()
+{
+    PAGED_CODE();
+
+    // Start the next ASIO session from the same state as a newly set buffer, so the stream side
+    // (IsInitialized) and the user-mode driver count from zero again.
+    m_notifyPosition = 0LL;
+    m_readPosition = 0LL;
+    m_writePosition = 0LL;
+
+    if (m_recHeader != nullptr)
+    {
+        InterlockedExchange(&m_recHeader->ReadyBuffers, 0);
+        _InterlockedExchange64((volatile LONG64 *)&m_recHeader->PlayBufferPosition, 0LL);
+        _InterlockedExchange64((volatile LONG64 *)&m_recHeader->RecCurrentPosition, 0LL);
+        // The user-mode driver starts each session expecting the first notification at position 0,
+        // one period after its initial value of -period. Use that value here, so a notification
+        // left over from the previous session reads as no progress instead of a jump.
+        _InterlockedExchange64((volatile LONG64 *)&m_recHeader->RecBufferPosition, -(LONGLONG)m_bufferPeriod);
+    }
+}
+
+_Use_decl_annotations_
+PAGED_CODE_SEG
 void AsioBufferObject::SendNotificationToAsio()
 {
     PAGED_CODE();

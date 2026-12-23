@@ -360,6 +360,11 @@ class StreamObject
     PAGED_CODE_SEG
     void SetMixingEngineThreadReady();
 
+    // Call with the ASIO wait lock held.
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    void ResetAsioPositions();
+
     static __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     StreamObject * Create(

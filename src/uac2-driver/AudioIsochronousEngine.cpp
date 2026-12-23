@@ -969,7 +969,9 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
         {
             InterlockedIncrement(&m_startCounterIsoStream);
             WdfWaitLockAcquire(m_asioWaitLock, nullptr);
-            if (m_asioBufferObject != nullptr)
+            // Only a running ASIO client paces the stream. When Windows audio starts the stream
+            // while ASIO is stopped, leave the ASIO buffers idle; StartAsioStream marks them ready.
+            if ((m_asioBufferObject != nullptr) && (m_startCounterAsio != 0))
             {
                 m_asioBufferObject->SetReady();
             }
@@ -4335,15 +4337,39 @@ NTSTATUS AudioIsochronousEngine::StartAsioStream(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
     if (m_startCounterAsio == 0)
     {
+        // The user-mode driver starts every session from position zero, including a start after
+        // a stop that kept its buffers. Reset this side to match before marking it ready.
+        AcquireAsioWaitLock();
+        if (m_asioBufferObject != nullptr)
+        {
+            m_asioBufferObject->ResetPositions();
+        }
+        ReleaseAsioWaitLock();
+
         if (m_startCounterWdmAudio == 0)
         {
             status = StartIsoStream();
+            if (NT_SUCCESS(status))
+            {
+                AcquireAsioWaitLock();
+                if (m_asioBufferObject != nullptr)
+                {
+                    m_asioBufferObject->SetReady();
+                }
+                ReleaseAsioWaitLock();
+            }
         }
         else
         {
             AcquireAsioWaitLock();
             if (m_asioBufferObject != nullptr)
             {
+                // Windows audio kept the stream running, so its ASIO counters belong to the
+                // previous session.
+                if (m_streamObject != nullptr)
+                {
+                    m_streamObject->ResetAsioPositions();
+                }
                 m_asioBufferObject->SetReady();
                 status = STATUS_SUCCESS;
             }
@@ -4395,6 +4421,17 @@ NTSTATUS AudioIsochronousEngine::StopAsioStream(
         else
         {
             status = STATUS_SUCCESS;
+        }
+        if (m_startCounterAsio == 0)
+        {
+            // Stop pacing the stream to the ASIO buffers. Otherwise, while Windows audio keeps
+            // the stream running, both directions wait for an ASIO client that no longer runs.
+            AcquireAsioWaitLock();
+            if (m_asioBufferObject != nullptr)
+            {
+                m_asioBufferObject->ClearReady();
+            }
+            ReleaseAsioWaitLock();
         }
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
     }

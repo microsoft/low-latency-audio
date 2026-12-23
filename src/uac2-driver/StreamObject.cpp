@@ -904,6 +904,17 @@ bool StreamObject::IsFirstWakeUp()
 
 _Use_decl_annotations_
 PAGED_CODE_SEG
+void StreamObject::ResetAsioPositions()
+{
+    PAGED_CODE();
+
+    m_asioReadyPosition = 0LL;
+    m_outputAsioBufferedPosition = 0LL;
+    m_inputAsioBufferedPosition = 0LL;
+}
+
+_Use_decl_annotations_
+PAGED_CODE_SEG
 void StreamObject::SaveStartPCUs()
 {
     ULONGLONG currentTimePC = 0ULL;

@@ -134,6 +134,14 @@ class AsioBufferObject
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
+    void ClearReady();
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    void ResetPositions();
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
     void SendNotificationToAsio();
 
     __drv_maxIRQL(PASSIVE_LEVEL)

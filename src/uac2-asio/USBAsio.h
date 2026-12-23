@@ -164,6 +164,7 @@ class CUSBAsio : public IASIO, public CUnknown
     bool         InputOpen();
     void         ThreadStart();
     void         ThreadStop();
+    DWORD        GetBlockPeriodMs() const;
     void         BufferSwitchX();
     static ULONG GetSupportedSampleFormats();
 
