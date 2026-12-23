@@ -4674,6 +4674,18 @@ NTSTATUS AudioIsochronousEngine::SetBufferPeriod(
 
     if (bufferPeriod != m_audioStreamPropertySet.InternalParameters.SuggestedBufferPeriod)
     {
+        // Reject a period that isn't in the settings table before stopping anything, so a bad request leaves running streams alone.
+        bool isSupportedPeriod = false;
+        for (ULONG bufferSizeIndex = 0; bufferSizeIndex < (ARRAYSIZE(g_DriverSettingsTable) - 1); ++bufferSizeIndex)
+        {
+            if (g_DriverSettingsTable[bufferSizeIndex].PeriodFrames == bufferPeriod)
+            {
+                isSupportedPeriod = true;
+                break;
+            }
+        }
+        IF_TRUE_ACTION_JUMP(!isSupportedPeriod, status = STATUS_INVALID_PARAMETER;, Exit_BeforeWaitLockRelease);
+
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
         if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
         {
