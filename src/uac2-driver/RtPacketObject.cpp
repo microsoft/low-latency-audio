@@ -410,6 +410,12 @@ RtPacketObject::SetRtPackets(
     rtPacketInfo[deviceIndex].UsbChannel = channel;
     rtPacketInfo[deviceIndex].Channels = numOfChannelsPerDevice;
 
+    // The new owner starts from the first packet. This is done here, once the slot is claimed, and not
+    // when a stream is created, so that a stream created while another one holds the slot can't move
+    // the running stream's packet position.
+    ResetInternal(isInput, deviceIndex);
+    ResetCurrentPacket(isInput, deviceIndex);
+
     WdfWaitLockRelease(m_rtPacketLock);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit %!STATUS!", status);
@@ -420,8 +426,9 @@ RtPacketObject::SetRtPackets(
 _Use_decl_annotations_
 PAGED_CODE_SEG
 void RtPacketObject::UnsetRtPackets(
-    bool  isInput,
-    ULONG deviceIndex
+    bool    isInput,
+    ULONG   deviceIndex,
+    PVOID * rtPackets
 )
 {
     RT_PACKET_INFO * rtPacketInfo = nullptr;
@@ -442,10 +449,15 @@ void RtPacketObject::UnsetRtPackets(
 
     if (deviceIndex < numOfDevices)
     {
+        // Clear the slot only if it holds this stream's packets. A stream whose registration failed,
+        // because another stream already holds the slot, must not detach that stream's packets.
         WdfWaitLockAcquire(m_rtPacketLock, nullptr);
-        rtPacketInfo[deviceIndex].RtPackets = nullptr;
-        rtPacketInfo[deviceIndex].RtPacketsCount = 0;
-        rtPacketInfo[deviceIndex].RtPacketSize = 0;
+        if (rtPacketInfo[deviceIndex].RtPackets == rtPackets)
+        {
+            rtPacketInfo[deviceIndex].RtPackets = nullptr;
+            rtPacketInfo[deviceIndex].RtPacketsCount = 0;
+            rtPacketInfo[deviceIndex].RtPacketSize = 0;
+        }
         WdfWaitLockRelease(m_rtPacketLock);
     }
 }

@@ -88,8 +88,8 @@ CStreamEngine::CStreamEngine(
 
     RtlZeroMemory(m_packets, sizeof(m_packets));
 
-    m_audioIsochronousEngine->StreamResetInternal(m_input, m_deviceIndex);
-    m_audioIsochronousEngine->StreamResetCurrentPacket(m_input, m_deviceIndex);
+    // The packet position of this stream's endpoint is reset when the stream registers its packets
+    // (RtPacketObject::SetRtPackets). Another stream may still be running on the endpoint here.
 
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_CIRCUIT, "this = %p, m_streamFormat = %p", this, m_streamFormat);
     TraceAcxDataFormat(TRACE_LEVEL_VERBOSE, m_streamFormat);
@@ -247,7 +247,7 @@ VOID CStreamEngine::FreeRtPackets(
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry");
 
-    m_audioIsochronousEngine->StreamUnsetRtPackets(m_input, m_deviceIndex);
+    m_audioIsochronousEngine->StreamUnsetRtPackets(m_input, m_deviceIndex, m_packetTopAddresses);
 
     for (i = 0; i < PacketCount; ++i)
     {
@@ -578,7 +578,7 @@ CRenderStreamEngine::PrepareHardware()
     auto prepareHardwareScope = wil::scope_exit([&]() {
         if (!NT_SUCCESS(status))
         {
-            m_audioIsochronousEngine->StreamReleaseHardware(false, m_deviceIndex);
+            m_audioIsochronousEngine->StreamReleaseHardware(false, m_deviceIndex, this);
         }
     });
 
@@ -629,7 +629,7 @@ CRenderStreamEngine::ReleaseHardware()
     // m_SaveData.Cleanup();
 
     m_audioIsochronousEngine->StreamResetCurrentPacket(false, m_deviceIndex);
-    m_audioIsochronousEngine->StreamReleaseHardware(false, m_deviceIndex);
+    m_audioIsochronousEngine->StreamReleaseHardware(false, m_deviceIndex, this);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 
@@ -776,7 +776,7 @@ CCaptureStreamEngine::PrepareHardware()
     auto prepareHardwareScope = wil::scope_exit([&]() {
         if (!NT_SUCCESS(status))
         {
-            m_audioIsochronousEngine->StreamReleaseHardware(true, m_deviceIndex);
+            m_audioIsochronousEngine->StreamReleaseHardware(true, m_deviceIndex, this);
         }
     });
 
@@ -832,7 +832,7 @@ CCaptureStreamEngine::ReleaseHardware()
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry");
 
     m_audioIsochronousEngine->StreamResetCurrentPacket(true, m_deviceIndex);
-    m_audioIsochronousEngine->StreamReleaseHardware(true, m_deviceIndex);
+    m_audioIsochronousEngine->StreamReleaseHardware(true, m_deviceIndex, this);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 

@@ -3242,8 +3242,9 @@ PAGED_CODE_SEG
 _Use_decl_annotations_
 NTSTATUS
 AudioIsochronousEngine::StreamReleaseHardware(
-    bool  isInput,
-    ULONG deviceIndex
+    bool            isInput,
+    ULONG           deviceIndex,
+    CStreamEngine * streamEngine
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -3257,18 +3258,28 @@ AudioIsochronousEngine::StreamReleaseHardware(
         ReleaseStreamEngineWaitLock();
     });
 
+    //
+    // Clear the slot only if it holds the caller's stream engine. A second stream on the same endpoint
+    // fails before it takes the slot, and its cleanup must not detach the stream that is running.
+    //
     AcquireStreamEngineWaitLock();
     if (isInput)
     {
         RETURN_NTSTATUS_IF_TRUE(m_captureStreamEngine == nullptr, STATUS_UNSUCCESSFUL);
         RETURN_NTSTATUS_IF_TRUE(deviceIndex >= m_numOfInputDevices, STATUS_INVALID_PARAMETER);
-        m_captureStreamEngine[deviceIndex] = nullptr;
+        if (m_captureStreamEngine[deviceIndex] == streamEngine)
+        {
+            m_captureStreamEngine[deviceIndex] = nullptr;
+        }
     }
     else
     {
         RETURN_NTSTATUS_IF_TRUE(m_renderStreamEngine == nullptr, STATUS_UNSUCCESSFUL);
         RETURN_NTSTATUS_IF_TRUE(deviceIndex >= m_numOfOutputDevices, STATUS_INVALID_PARAMETER);
-        m_renderStreamEngine[deviceIndex] = nullptr;
+        if (m_renderStreamEngine[deviceIndex] == streamEngine)
+        {
+            m_renderStreamEngine[deviceIndex] = nullptr;
+        }
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
@@ -3599,8 +3610,9 @@ AudioIsochronousEngine::StreamSetRtPackets(
 PAGED_CODE_SEG
 _Use_decl_annotations_
 void AudioIsochronousEngine::StreamUnsetRtPackets(
-    bool  isInput,
-    ULONG deviceIndex
+    bool    isInput,
+    ULONG   deviceIndex,
+    PVOID * packets
 )
 {
     PAGED_CODE();
@@ -3610,7 +3622,7 @@ void AudioIsochronousEngine::StreamUnsetRtPackets(
 
     if (m_rtPacketObject != nullptr)
     {
-        m_rtPacketObject->UnsetRtPackets(isInput, deviceIndex);
+        m_rtPacketObject->UnsetRtPackets(isInput, deviceIndex, packets);
     }
 
     ReleaseStreamWaitLock();
