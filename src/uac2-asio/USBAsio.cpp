@@ -414,7 +414,11 @@ ASIOError CUSBAsio::start()
 
         m_isStarted = true;
 
-        ThreadStart(); // activate 'hardware'
+        if (!ThreadStart())
+        {
+            m_isStarted = false;
+            return ASE_HWMalfunction;
+        }
 
         return ASE_OK;
     }
@@ -1905,7 +1909,7 @@ unsigned int __stdcall CUSBAsio::AsioResetThread(void * param)
     return 0;
 }
 
-void CUSBAsio::ThreadStart()
+bool CUSBAsio::ThreadStart()
 {
     ResetEvent(m_stopEvent);
     // A notification the kernel driver sent after the previous worker stopped belongs to the old session.
@@ -1915,11 +1919,17 @@ void CUSBAsio::ThreadStart()
     }
     auto beginThreadResult = _beginthreadex(nullptr, 0, WorkerThread, this, 0, nullptr);
     m_workerThread = (HANDLE)beginThreadResult;
-    if ((beginThreadResult > 0) && (m_threadPriority == -2))
+    if (m_workerThread == nullptr)
+    {
+        _tcscpy_s(m_errorMessage, ERROR_MESSAGE_LENGTH, _T("Could not create the ASIO audio thread."));
+        return false;
+    }
+    if (m_threadPriority == -2)
     {
         SetThreadPriority(m_workerThread, THREAD_PRIORITY_TIME_CRITICAL);
         info_print_(_T("call SetThreadPriority %d.\n"), THREAD_PRIORITY_TIME_CRITICAL);
     }
+    return true;
 }
 
 void CUSBAsio::ThreadStop()
