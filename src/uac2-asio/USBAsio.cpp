@@ -1871,9 +1871,9 @@ unsigned int __stdcall CUSBAsio::AsioResetThread(void * param)
                     oldSampleRate = self->m_nextSampleRate;
                 }
             }
-            if (self->m_isSupportDropoutDetection && self->m_isRequireReportDropout)
+            if (InterlockedExchange(&self->m_isRequireReportDropout, FALSE) && self->m_isSupportDropoutDetection)
             {
-                self->m_isRequireReportDropout = false;
+                auto lockClient = self->m_clientInfoCS.lock();
                 if (self->m_callbacks != nullptr && self->m_callbacks->asioMessage != nullptr)
                 {
                     info_print_(_T("AsioResetThread: dropout detect callback.\n"));
@@ -2064,8 +2064,6 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
             if ((curHdr.DeviceStatus & toInt(DeviceStatuses::OverloadDetected)) != 0)
             {
                 info_print_(_T("overload detected.\n"));
-                self->m_isRequireReportDropout = true;
-                setAsioResetEvent = true;
                 recHdr->DeviceStatus &= ~((ULONG)toInt(DeviceStatuses::OverloadDetected));
             }
             if ((curHdr.DeviceStatus & toInt(DeviceStatuses::LatencyChanged)) != 0)
@@ -2095,9 +2093,18 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
             {
                 LONG positionDiff = (LONG)(curHdr.RecBufferPosition - prevHdr.RecBufferPosition);
                 LONG iteration = positionDiff / self->m_blockFrames;
+                // A scheduling gap alone is an overload, not a request to reopen the device.
+                const bool skipped = iteration > 3 &&
+                                     !(curHdr.DeviceStatus & toInt(DeviceStatuses::ResetRequired)) &&
+                                     curHdr.CurrentSampleRate == (ULONG)self->m_sampleRate;
+                if (self->m_isSupportDropoutDetection &&
+                    (skipped || (curHdr.DeviceStatus & toInt(DeviceStatuses::OverloadDetected))))
+                {
+                    InterlockedExchange(&self->m_isRequireReportDropout, TRUE);
+                    setAsioResetEvent = true;
+                }
                 if (iteration > 3)
                 {
-                    SetEvent(self->m_asioResetEvent);
                     iteration %= 2;
                 }
                 while (iteration > 0)
