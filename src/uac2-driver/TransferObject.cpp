@@ -442,7 +442,9 @@ TransferObject::SetUrbIsochronousParametersInput(
         for (ULONG i = 0; i < m_urb->UrbIsochronousTransfer.NumberOfPackets; ++i)
         {
             m_urb->UrbIsochronousTransfer.IsoPacket[i].Offset = i * m_isoPacketSize;
-            m_urb->UrbIsochronousTransfer.IsoPacket[i].Length = m_isoPacketSize;
+            // Length is an output for isochronous IN. Arm it with 0 so a packet the stack
+            // does not update is not mistaken for a full packet of captured data.
+            m_urb->UrbIsochronousTransfer.IsoPacket[i].Length = 0;
             m_urb->UrbIsochronousTransfer.IsoPacket[i].Status = 0;
             m_isoPacketBuffer[i] = &(m_dataBuffer[m_urb->UrbIsochronousTransfer.IsoPacket[i].Offset]);
             // Do not initialize m_isoPacketLength as it will be referenced in MixingEngineThread.
@@ -1285,9 +1287,16 @@ void TransferObject::RecordIsoPacketLength()
 
     for (ULONG i = 0; i < m_urb->UrbIsochronousTransfer.NumberOfPackets; ++i)
     {
+        // Treat failed packets (for example, ones that were not accessed because the URB
+        // was late) as empty, so stale buffer contents are not delivered as captured audio.
+        ULONG length = m_urb->UrbIsochronousTransfer.IsoPacket[i].Length;
+        if (!USBD_SUCCESS(m_urb->UrbIsochronousTransfer.IsoPacket[i].Status) || (length > m_isoPacketSize))
+        {
+            length = 0;
+        }
         m_totalProcessedBytesSoFar[i] = totalProcessedBytes;
-        m_isoPacketLength[i] = m_urb->UrbIsochronousTransfer.IsoPacket[i].Length;
-        totalProcessedBytes += m_isoPacketLength[i];
+        m_isoPacketLength[i] = length;
+        totalProcessedBytes += length;
     }
 }
 
