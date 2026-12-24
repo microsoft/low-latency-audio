@@ -1417,6 +1417,12 @@ NTSTATUS AudioIsochronousEngine::ProcessTransferIn(
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "in frame %u : urb failed with status %08x", transferObject->GetStartFrame(), usbdStatus);
     }
 
+    if (streamObject->IsIoSteady() && (transferObject->GetLockDelayCount() == 0))
+    {
+        const bool emptyUrb = transferObject->IsEmptyInputUrb();
+        transferObject->ReplaceLostInputPackets(streamObject->TrackEmptyInputUrb(emptyUrb));
+    }
+
     ULONG transferredBytesInThisIrp = 0;
     ULONG invalidPacket = 0;
     status = transferObject->UpdateTransferredBytesInThisIrp(transferredBytesInThisIrp, &invalidPacket);

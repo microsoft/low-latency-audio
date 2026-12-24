@@ -1545,6 +1545,30 @@ bool StreamObject::IsIoSteady()
 
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
+bool StreamObject::TrackEmptyInputUrb(
+    bool empty
+)
+{
+    // A late completion has been seen to leave one URB unaccessed; a device that stops sending
+    // leaves every URB empty, and is not padded with silence for more than this many URBs.
+    const LONG c_maxReplacedEmptyInputUrbs = 2;
+
+    if (!empty)
+    {
+        InterlockedExchange(&m_emptyInputUrbCount, 0);
+        return false;
+    }
+
+    if (m_emptyInputUrbCount > c_maxReplacedEmptyInputUrbs)
+    {
+        return false;
+    }
+
+    return InterlockedIncrement(&m_emptyInputUrbCount) <= c_maxReplacedEmptyInputUrbs;
+}
+
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
 void StreamObject::SetFeedbackStale(
     const ULONG startFrame,
     const ULONG feedbackValue

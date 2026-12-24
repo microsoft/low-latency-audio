@@ -1302,6 +1302,106 @@ void TransferObject::RecordIsoPacketLength()
 
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
+bool TransferObject::IsEmptyInputUrb()
+{
+    bool empty = true;
+
+    ASSERT(m_direction == IsoDirection::In);
+
+    WdfSpinLockAcquire(m_spinLock);
+
+    if (m_urb == nullptr)
+    {
+        empty = false;
+    }
+    else
+    {
+        for (ULONG i = 0; i < m_urb->UrbIsochronousTransfer.NumberOfPackets; ++i)
+        {
+            if (!USBD_SUCCESS(m_urb->UrbIsochronousTransfer.IsoPacket[i].Status) || (m_urb->UrbIsochronousTransfer.IsoPacket[i].Length != 0))
+            {
+                empty = false;
+                break;
+            }
+        }
+    }
+
+    WdfSpinLockRelease(m_spinLock);
+
+    return empty;
+}
+
+//
+// A packet that failed, or an IN URB that came back with every packet still at its armed
+// length of 0 (the controller never accessed it), carries no data even though bus time passed
+// and the device produced audio. Counting such packets as empty shifts capture, and the output
+// sized from it, against the device clock for the rest of the stream. Replace them with silence
+// of the expected length instead. replaceAll replaces every packet in the URB.
+//
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
+ULONG TransferObject::ReplaceLostInputPackets(
+    bool replaceAll
+)
+{
+    const auto &    propertySet = m_audioIsochronousEngine->GetAudioStreamPropertySet();
+    const ULONGLONG sampleRate = propertySet.AudioProperty.SampleRate;
+    const ULONGLONG packetsPerSec = propertySet.InputProperty.PacketsPerSec;
+    const ULONG     bytesPerBlock = propertySet.InputProperty.BytesPerBlock;
+    ULONG           replaced = 0;
+
+    ASSERT(m_direction == IsoDirection::In);
+
+    if ((sampleRate == 0) || (packetsPerSec == 0) || (bytesPerBlock == 0) || (m_isoPacketSize < bytesPerBlock))
+    {
+        return 0;
+    }
+
+    const ULONG maxBytes = (m_isoPacketSize / bytesPerBlock) * bytesPerBlock;
+
+    WdfSpinLockAcquire(m_spinLock);
+
+    if (m_urb != nullptr)
+    {
+        const ULONGLONG firstPacket = (ULONGLONG)m_urb->UrbIsochronousTransfer.StartFrame * packetsPerSec / 1000;
+
+        for (ULONG i = 0; i < m_urb->UrbIsochronousTransfer.NumberOfPackets; ++i)
+        {
+            if (!replaceAll && USBD_SUCCESS(m_urb->UrbIsochronousTransfer.IsoPacket[i].Status))
+            {
+                continue;
+            }
+
+            // Spread the fractional samples per packet the way the device does, by packet number.
+            const ULONGLONG packet = firstPacket + i;
+            const ULONG     samples = (ULONG)(((packet + 1) * sampleRate / packetsPerSec) - (packet * sampleRate / packetsPerSec));
+            const ULONG     bytes = min(samples * bytesPerBlock, maxBytes);
+            const ULONG     offset = m_urb->UrbIsochronousTransfer.IsoPacket[i].Offset;
+
+            if ((m_dataBuffer == nullptr) || (offset > m_maxXferSize) || (bytes > m_maxXferSize - offset))
+            {
+                continue;
+            }
+
+            RtlZeroMemory(&m_dataBuffer[offset], bytes);
+            m_urb->UrbIsochronousTransfer.IsoPacket[i].Length = bytes;
+            m_urb->UrbIsochronousTransfer.IsoPacket[i].Status = USBD_STATUS_SUCCESS;
+            ++replaced;
+        }
+
+        if (replaced != 0)
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "in frame %u : %u of %u packets lost (%s), replaced with silence", m_urb->UrbIsochronousTransfer.StartFrame, replaced, m_urb->UrbIsochronousTransfer.NumberOfPackets, replaceAll ? "not accessed" : "failed");
+        }
+    }
+
+    WdfSpinLockRelease(m_spinLock);
+
+    return replaced;
+}
+
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
 ULONG TransferObject::GetFeedbackSum(ULONG & validFeedback)
 {
     ULONG feedbackSum = 0;

@@ -325,6 +325,14 @@ class StreamObject
     NONPAGED_CODE_SEG
     bool IsIoSteady();
 
+    // Counts consecutive IN URBs that came back with no packets accessed. Returns true while
+    // there have been few enough in a row to treat them as lost and replace them.
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    bool TrackEmptyInputUrb(
+        _In_ bool empty
+    );
+
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
     void SetFeedbackStale(
@@ -589,6 +597,8 @@ class StreamObject
     volatile LONG m_completionProcessor{-1};
     volatile LONG m_completionProcessorCandidate{-1};
     volatile LONG m_completionProcessorCount{0};
+
+    volatile LONG m_emptyInputUrbCount{0};
 
     LONG m_recoverActive{0};
     LONG m_requirePortReset{0};

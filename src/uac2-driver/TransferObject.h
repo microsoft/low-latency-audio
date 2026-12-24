@@ -166,6 +166,16 @@ class TransferObject
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
+    bool IsEmptyInputUrb();
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    ULONG ReplaceLostInputPackets(
+        _In_ bool replaceAll
+    );
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
     ULONG GetFeedbackSum(
         _Out_ ULONG & validFeedback
     );
