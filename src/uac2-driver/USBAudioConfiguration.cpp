@@ -3428,7 +3428,10 @@ NTSTATUS USBAudio2ControlInterface::SetDefaultAttributeAll(
 
     RETURN_NTSTATUS_IF_FAILED(SetDefaultSelectorUnit(deviceContext));
 
-    RETURN_NTSTATUS_IF_FAILED(SetDefaultFeatureUnit(deviceContext));
+    // Do not change Feature Unit settings (volume, mute, etc.) at driver load.
+    // Calling SetDefaultFeatureUnit here sets the volume to its maximum, which can
+    // unexpectedly override the volume the user has set on the device itself.
+    // RETURN_NTSTATUS_IF_FAILED(SetDefaultFeatureUnit(deviceContext));
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DESCRIPTOR, "%!FUNC! Exit %!STATUS!", status);
 
