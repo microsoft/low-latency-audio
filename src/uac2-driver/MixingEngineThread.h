@@ -87,6 +87,13 @@ class MixingEngineThread : public WorkerThread
         _In_ PKEVENT outputReadyEvent
     );
 
+    // Call only from the mixing engine thread.
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    void MoveToProcessor(
+        _In_ ULONG processorIndex
+    );
+
     static __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     MixingEngineThread * CreateMixingEngineThread(
@@ -102,6 +109,13 @@ class MixingEngineThread : public WorkerThread
     PAGED_CODE_SEG
     virtual void ThreadMain();
 
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    void SetWakeUpTimer(
+        _In_ PEX_TIMER exTimer,
+        _In_ LONGLONG  dueTime
+    );
+
     StreamObject * m_streamObject{nullptr};
     const ULONG    m_newTimerResolution;
     ULONG          m_currentTimerResolution{0};
@@ -115,6 +129,10 @@ class MixingEngineThread : public WorkerThread
     };
     ULONG m_waitEventsCount{0};
     ULONG m_classicFramesPerIrp{1};
+
+    // Processor index this thread is bound to by MoveToProcessor, or -1, and the affinity to restore.
+    LONG           m_processorIndex{-1};
+    GROUP_AFFINITY m_previousAffinity{};
 };
 
 #endif

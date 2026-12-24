@@ -561,6 +561,10 @@ class StreamObject
         _In_ PDEVICE_CONTEXT deviceContext
     );
 
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    void TrackCompletionProcessor();
+
     const PDEVICE_CONTEXT    m_deviceContext;
     AudioIsochronousEngine * m_audioIsochronousEngine{nullptr};
 
@@ -580,6 +584,11 @@ class StreamObject
     volatile ULONG m_streamStatus{toInt(StreamStatuses::NotStable)};
     volatile LONG  m_overloadDetected{FALSE};
     bool           m_feedbackStable{false};
+
+    // Processor index that the USB completions run on, once stable; -1 until then.
+    volatile LONG m_completionProcessor{-1};
+    volatile LONG m_completionProcessorCandidate{-1};
+    volatile LONG m_completionProcessorCount{0};
 
     LONG m_recoverActive{0};
     LONG m_requirePortReset{0};

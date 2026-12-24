@@ -499,6 +499,8 @@ void StreamObject::CompleteRequest(
 
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - currentTimeUs, qpcPosition, %s, %llu, %llu,", GetDirectionString(direction), currentTimeUs, qpcPosition);
 
+    TrackCompletionProcessor();
+
     if ((lastTimeUs != 0) && (timeDiffUs > thresholdUs))
     {
         InterlockedExchange(&m_overloadDetected, TRUE);
@@ -533,6 +535,28 @@ void StreamObject::CompleteRequest(
 
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - isoRequestCompletionTime.LastTimeUs, isoRequestCompletionTime.LastQPCPosition, %llu, %llu", isoRequestCompletionTime.LastTimeUs, isoRequestCompletionTime.LastQPCPosition);
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - qpcPosition, periodUs, periodQPCPosition, %llu, %llu, %llu", qpcPosition, periodUs, periodQPCPosition);
+}
+
+//
+// Publishes the processor that runs the USB completions once several completions in a row
+// have run on it, so that the mixing engine thread does not move back and forth when
+// completions are spread over several processors.
+//
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
+void StreamObject::TrackCompletionProcessor()
+{
+    const LONG c_stableCompletionCount = 8;
+    const LONG processor = (LONG)KeGetCurrentProcessorNumberEx(nullptr);
+
+    if (InterlockedExchange(&m_completionProcessorCandidate, processor) != processor)
+    {
+        InterlockedExchange(&m_completionProcessorCount, 1);
+    }
+    else if ((m_completionProcessorCount < c_stableCompletionCount) && (InterlockedIncrement(&m_completionProcessorCount) == c_stableCompletionCount))
+    {
+        InterlockedExchange(&m_completionProcessor, processor);
+    }
 }
 
 _Use_decl_annotations_
@@ -831,6 +855,11 @@ NTSTATUS StreamObject::Wait()
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
     if (m_mixingEngineThread != nullptr)
     {
+        const LONG completionProcessor = InterlockedCompareExchange(&m_completionProcessor, -1, -1);
+        if (completionProcessor >= 0)
+        {
+            m_mixingEngineThread->MoveToProcessor((ULONG)completionProcessor);
+        }
         status = m_mixingEngineThread->Wait();
     }
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);

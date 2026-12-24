@@ -206,6 +206,7 @@ typedef struct _INTERNAL_PARAMETERS
     // When a value containing the OperationFlags::UseKernelOffset flag (0x10000000) and OR is written, the offset is calculated by the kernel driver based on the device model and connection status, and the value specified in this parameter is added and used.
     // If a value is written with the OperationFlags::UseKernelLatency flag (0x80000000) and OR, the latency value used by the ASIO driver is calculated in the kernel.
     // When using dropout detection, you need to specify this flag.
+    // When the 0x40000000 flag is set, the value is in microframes (1/8 ms); on full speed it is rounded up to whole frames.
     // Value range: 0~128 and OperationFlags::UseKernelOffset flags (0x10000000), OperationFlags::UseKernelLatency flags (0x80000000)
     ULONG InputBufferOperationOffset;
 
@@ -218,6 +219,7 @@ typedef struct _INTERNAL_PARAMETERS
     // When a value containing the OperationFlags::UseKernelOffset flag (0x10000000) and OR is written, the offset is calculated by the kernel driver based on the device model and connection status, and the value specified in this parameter is added and used.
     // If a value is written with the OperationFlags::UseKernelLatency flag (0x80000000) and OR, the latency value used by the ASIO driver is calculated in the kernel.
     // When using dropout detection, you need to specify this flag.
+    // When the 0x40000000 flag is set, the value is in microframes (1/8 ms); on full speed it is rounded up to whole frames.
     // Value range: 0~128 and OperationFlags::UseKernelOffset flags (0x10000000), OperationFlags::UseKernelLatency flags (0x80000000)
     ULONG OutputBufferOperationOffset;
 

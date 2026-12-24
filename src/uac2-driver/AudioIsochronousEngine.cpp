@@ -62,14 +62,14 @@ static const UAC_DRIVER_FLAGS g_DriverSettingsTable[] = {
     {192, {3, 3, 0xb0000004, 0x90000000}},
     {128, {3, 3, 0xb0000004, 0x90000000}},
     {96, {3, 2, 0xb0000003, 0x90000000}},
-    {64, {3, 2, 0xb0000003, 0x90000000}},
-    {48, {3, 1, 0xb0000002, 0x90000000}},
-    {32, {3, 1, 0xb0000002, 0x90000000}},
-    {24, {3, 1, 0xb0000002, 0x90000000}},
-    {16, {3, 1, 0xb0000002, 0x90000000}},
-    {12, {3, 1, 0xb0000002, 0x90000000}},
-    {8, {3, 1, 0xb0000002, 0x90000000}},
-    {4, {3, 1, 0xb0000002, 0x90000000}},
+    {64, {3, 1, 0xf000000c, 0x90000000}},
+    {48, {3, 1, 0xf000000c, 0x90000000}},
+    {32, {3, 1, 0xf000000c, 0x90000000}},
+    {24, {3, 1, 0xf000000c, 0x90000000}},
+    {16, {3, 1, 0xf000000c, 0x90000000}},
+    {12, {3, 1, 0xf000000c, 0x90000000}},
+    {8, {3, 1, 0xf000000c, 0x90000000}},
+    {4, {3, 1, 0xf000000c, 0x90000000}},
     {0, {4, 4, 0xb0000007, 0x90000000}},
 };
 
@@ -533,7 +533,8 @@ AudioIsochronousEngine::CalculateUsbLatency(
 
     if ((inBufferOperationOffset & 0x40000000UL) != 0)
     {
-        usbLatency->InputOffsetFrame = (inHardwareMs + inHubMs) * m_deviceContext->FramesPerMs + (inRawOffset * m_deviceContext->FramesPerMs / 8);
+        // The raw offset is in microframes; round up to whole frames on full speed.
+        usbLatency->InputOffsetFrame = (inHardwareMs + inHubMs) * m_deviceContext->FramesPerMs + ((inRawOffset * m_deviceContext->FramesPerMs + 7) / 8);
         usbLatency->InputOffsetMs = usbLatency->InputOffsetFrame / m_deviceContext->FramesPerMs;
     }
     else
@@ -564,7 +565,8 @@ AudioIsochronousEngine::CalculateUsbLatency(
 
     if ((outBufferOperationOffset & 0x40000000UL) != 0)
     {
-        usbLatency->OutputOffsetFrame = (outHardwareMs + outHubMs) * m_deviceContext->FramesPerMs + (outRawOffset * m_deviceContext->FramesPerMs / 8);
+        // The raw offset is in microframes; round up to whole frames on full speed.
+        usbLatency->OutputOffsetFrame = (outHardwareMs + outHubMs) * m_deviceContext->FramesPerMs + ((outRawOffset * m_deviceContext->FramesPerMs + 7) / 8);
         usbLatency->OutputOffsetMs = usbLatency->OutputOffsetFrame / m_deviceContext->FramesPerMs;
         if (outHardwareMs != 0)
         {
