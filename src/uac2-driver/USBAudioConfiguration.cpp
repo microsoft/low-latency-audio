@@ -9267,6 +9267,16 @@ Return Value:
         }
     }
 
+    // Don't split a number: "Output 11" and "Output 12" become "Output 11/12", not "Output 11/2".
+    auto isDigit = [](WCHAR character) { return (character >= L'0') && (character <= L'9'); };
+    if (((index < leftLength) && isDigit(leftChannelName[index])) || ((index < rightLength) && isDigit(rightChannelName[index])))
+    {
+        while ((index > 0) && isDigit(leftChannelName[index - 1]))
+        {
+            index--;
+        }
+    }
+
     RtlStringCchCopyNW(channelName, length, leftChannelName, index);
     indexLast = index;
 
