@@ -38,6 +38,7 @@ Environment:
 #include "iasiodrv.h"
 #include "UAC_User.h"
 
+#include <atomic>
 #include <cstdint>
 #include <type_traits>
 
@@ -162,7 +163,8 @@ class CUSBAsio : public IASIO, public CUnknown
 
   private:
     bool         InputOpen();
-    void         ThreadStart();
+    bool         ThreadStart();
+    bool         StartDeviceStream();
     void         ThreadStop();
     DWORD        GetBlockPeriodMs() const;
     void         BufferSwitchX();
@@ -188,7 +190,7 @@ class CUSBAsio : public IASIO, public CUnknown
     ULONG                         m_activeOutputs{0};
     long                          m_toggle{0};
     bool                          m_isActive{false};
-    bool                          m_isStarted{false};
+    std::atomic<bool>             m_isStarted{false};
     bool                          m_isTimeInfoMode{false};
     bool                          m_isTcRead{false};
     TCHAR                         m_errorMessage[ERROR_MESSAGE_LENGTH]{};
@@ -219,6 +221,11 @@ class CUSBAsio : public IASIO, public CUnknown
     HANDLE                        m_deviceReadyEvent{nullptr};
     HANDLE                        m_stopEvent{nullptr};
     HANDLE                        m_workerThread{nullptr};
+    wil::unique_handle            m_streamStarted;
+    std::atomic<bool>             m_startPending{false};
+    enum class StartPhase { Idle, Priming, StartingUsb, Running, Failed, Cancelling };
+    std::atomic<StartPhase>       m_startPhase{StartPhase::Idle};
+    wil::critical_section         m_startCS;
     LONG                          m_threadPriority{-2};
     HANDLE                        m_asioResetEvent{nullptr};
     HANDLE                        m_terminateAsioResetEvent{nullptr};
