@@ -199,7 +199,7 @@ class CUSBAsio : public IASIO, public CUnknown
     bool                          m_isSupportDropoutDetection{false};
     LONG                          m_isRequireReportDropout{FALSE};
     bool                          m_isRequireLatencyChange{false};
-    LONG                          m_outputReadyBlock{0};
+    bool                          m_outputReadySeen{false}; // Guarded by m_recBufferCS.
     HANDLE                        m_usbDeviceHandle{INVALID_HANDLE_VALUE};
     UAC_AUDIO_PROPERTY            m_audioProperty{0};
     ASIOIoFormatType              m_requestedSampleFormat{0};
@@ -223,7 +223,6 @@ class CUSBAsio : public IASIO, public CUnknown
     HANDLE                        m_asioResetEvent{nullptr};
     HANDLE                        m_terminateAsioResetEvent{nullptr};
     HANDLE                        m_asioResetThread{nullptr};
-    HANDLE                        m_outputReadyBlockEvent{nullptr};
 
     static unsigned int __stdcall WorkerThread(
         _In_ void * Param
