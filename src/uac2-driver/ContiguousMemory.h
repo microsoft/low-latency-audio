@@ -70,8 +70,10 @@ class ContiguousMemory
     NONPAGED_CODE_SEG
     PUCHAR
     GetDataBuffer(
-        _In_ LONG         index,
-        _In_ IsoDirection direction
+        _In_ ULONG        index,
+        _In_ ULONG        irpNumber,
+        _In_ IsoDirection direction,
+        _Out_ PULONG      size
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)

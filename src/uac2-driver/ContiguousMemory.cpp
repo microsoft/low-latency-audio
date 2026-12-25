@@ -242,18 +242,39 @@ _Use_decl_annotations_
 NONPAGED_CODE_SEG
 PUCHAR
 ContiguousMemory::GetDataBuffer(
-    LONG         index,
-    IsoDirection direction
+    ULONG        index,
+    ULONG        irpNumber,
+    IsoDirection direction,
+    PULONG       size
 )
 {
-    PUCHAR dataBuffer = nullptr;
+    *size = 0;
 
-    if (IsValid(index, direction))
+    const ULONG directionIndex = static_cast<ULONG>(direction);
+    if ((directionIndex >= toULONG(IsoDirection::NumOfIsoDirection)) || (c_maxIrpNumber == 0) || (index >= irpNumber))
     {
-        dataBuffer = m_contiguousMemory[static_cast<ULONG>(direction)][index];
+        return nullptr;
     }
 
-    return dataBuffer;
+    //
+    // Each slot is sized for the longest transfer. When more IRPs than slots are queued, the IRPs share the slots:
+    // IRP index uses part (index / slots) of slot (index % slots), and the parts start on page boundaries.
+    //
+    const ULONG slot = index % c_maxIrpNumber;
+    const ULONG partsPerSlot = (irpNumber + c_maxIrpNumber - 1) / c_maxIrpNumber;
+    ULONG       partSize = m_contiguousMemorySize[directionIndex];
+    if (partsPerSlot > 1)
+    {
+        partSize = (partSize / partsPerSlot) & ~(PAGE_SIZE - 1);
+    }
+
+    if ((m_contiguousMemory[directionIndex][slot] == nullptr) || (partSize == 0))
+    {
+        return nullptr;
+    }
+
+    *size = partSize;
+    return m_contiguousMemory[directionIndex][slot] + ((index / c_maxIrpNumber) * partSize);
 }
 
 _Use_decl_annotations_

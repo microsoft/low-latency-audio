@@ -33,6 +33,10 @@ Environment:
 #include "UAC_User.h"
 
 #define UAC_MAX_IRP_NUMBER                  8
+// IRPs queued per pipe. When transfers are shorter than the table's queued frames per IRP, more than MaxIrpNumber
+// IRPs are queued and they share the MaxIrpNumber contiguous memory slots, so IRPs x ClassicFramesPerIrp never
+// exceeds UAC_MAX_IRP_NUMBER x UAC_MAX_CLASSIC_FRAMES_PER_IRP.
+#define UAC_MAX_QUEUED_IRP_NUMBER           32
 #define UAC_MAX_FRAMES_PER_MS               8    // USBAudioAcxDriver original
 
 #define UAC_DEFAULT_SUGGESTED_BUFFER_PERIOD UAC_DEFAULT_ASIO_BUFFER_SIZE
@@ -131,6 +135,9 @@ typedef struct _UAC_DRIVER_PARAMETER
     ULONG ClassicFramesPerIrp2;
     ULONG OutputBufferOperationOffset;
     ULONG InputBufferOperationOffset;
+    // USB frames kept queued per MaxIrpNumber on a USB 2.0 or later device. When ClassicFramesPerIrp2 is shorter,
+    // more IRPs are queued so that a late completion is ridden out as well as with longer transfers.
+    ULONG QueuedFramesPerIrp2;
 } UAC_DRIVER_PARAMETER;
 
 typedef struct _UAC_DRIVER_FLAGS
@@ -249,6 +256,7 @@ typedef struct _AUDIO_STREAM_PROPERTY_SET
     UACSampleFormat     SampleFormatBackup;
     UACSampleFormat     DesiredSampleFormat;
     ULONG               ClassicFramesPerIrp;
+    ULONG               IrpNumber;           // IRPs queued per pipe, at least InternalParameters.MaxIrpNumber
     bool                IsDeviceAdaptive;    // True if the output Endpoint is Adaptive
     bool                IsDeviceSynchronous; // True if the output Endpoint is Synchronous
 } AUDIO_STREAM_PROPERTY_SET, *PAUDIO_STREAM_PROPERTY_SET;

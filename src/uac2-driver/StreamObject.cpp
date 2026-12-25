@@ -54,6 +54,12 @@ StreamObject * StreamObject::Create(
 {
     PAGED_CODE();
 
+    // The transfer object arrays hold UAC_MAX_QUEUED_IRP_NUMBER IRPs.
+    if ((maxIrpNumber == 0) || (maxIrpNumber > UAC_MAX_QUEUED_IRP_NUMBER))
+    {
+        return nullptr;
+    }
+
     StreamObject * streamObject = new (POOL_FLAG_NON_PAGED, DRIVER_TAG) StreamObject(deviceContext, audioIsochronousEngine, ioStable, ioStreaming, ioSteady, maxIrpNumber);
 
     if ((streamObject != nullptr) && ((streamObject->m_positionSpinLock == nullptr) || (streamObject->m_packetSpinLock == nullptr)))
@@ -122,7 +128,7 @@ StreamObject::~StreamObject()
 
     TerminateMixingEngineThread();
 
-    for (ULONG index = 0; index < UAC_MAX_IRP_NUMBER; index++)
+    for (ULONG index = 0; index < ARRAYSIZE(m_inputTransferObject); index++)
     {
         if (m_inputTransferObject[index] != nullptr)
         {
@@ -442,7 +448,7 @@ StreamObject::CancelRequestAll()
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    for (ULONG index = 0; index < UAC_MAX_IRP_NUMBER; index++)
+    for (ULONG index = 0; index < ARRAYSIZE(m_inputTransferObject); index++)
     {
         if (m_inputTransferObject[index] != nullptr)
         {
@@ -609,6 +615,7 @@ StreamObject::CalculateTransferSizeAndSetURB(
     PURB        urb,
     const ULONG startFrame,
     const ULONG numPackets,
+    const ULONG maxTransferSize,
     const ULONG lockDelayCount,
     LONG *      asyncPacketsCount,
     LONG *      syncPacketsCount
@@ -621,7 +628,7 @@ StreamObject::CalculateTransferSizeAndSetURB(
     LONGLONG requiredSamples = 0;
 
     // Use only the contents of the previous IRP
-    ULONG irpIndex = (index == 0) ? m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1 : index - 1;
+    ULONG irpIndex = (index == 0) ? c_maxIrpNumber - 1 : index - 1;
 
     requiredSamples = 0;
 
@@ -687,7 +694,7 @@ StreamObject::CalculateTransferSizeAndSetURB(
             }
 
             ULONG packetSize = samples * m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;
-            if (transferSize + packetSize > m_audioIsochronousEngine->GetOutputInterfaceAndPipe().MaximumTransferSize)
+            if (transferSize + packetSize > maxTransferSize)
             {
                 packetSize = 0;
             }
@@ -758,9 +765,9 @@ StreamObject::CalculateTransferSizeAndSetURB(
             {
                 TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "Abnormal output packet size, %d samples, frame %u, iso packet %u.", samples, startFrame, i);
             }
-            if (transferSize + packetSize > m_audioIsochronousEngine->GetOutputInterfaceAndPipe().MaximumTransferSize)
+            if (transferSize + packetSize > maxTransferSize)
             {
-                TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "Transfer size exceeds limit, size %u bytes, limit %u bytes, frame %u, iso packet %u.", transferSize + packetSize, m_audioIsochronousEngine->GetOutputInterfaceAndPipe().MaximumTransferSize, startFrame, i);
+                TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "Transfer size exceeds limit, size %u bytes, limit %u bytes, frame %u, iso packet %u.", transferSize + packetSize, maxTransferSize, startFrame, i);
                 packetSize = 0;
             }
             urb->UrbIsochronousTransfer.IsoPacket[i].Offset = transferSize;
@@ -1107,12 +1114,12 @@ void StreamObject::UpdateCompletedPacket(
     WdfSpinLockAcquire(m_packetSpinLock);
     if (isInput)
     {
-        currentPacketNumber = (ULONG)((m_inputCompletedPacket / numberOfPackets) % m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber);
+        currentPacketNumber = (ULONG)((m_inputCompletedPacket / numberOfPackets) % c_maxIrpNumber);
         m_inputCompletedPacket += numberOfPackets;
     }
     else
     {
-        currentPacketNumber = (ULONG)((m_outputCompletedPacket / numberOfPackets) % m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber);
+        currentPacketNumber = (ULONG)((m_outputCompletedPacket / numberOfPackets) % c_maxIrpNumber);
         m_outputCompletedPacket += numberOfPackets;
         if (!m_audioIsochronousEngine->HasInputIsochronousInterface())
         {
@@ -1761,7 +1768,7 @@ void StreamObject::MixingEngineThreadMain(
     const ULONG     outputPacketsPerMs = m_deviceContext->FramesPerMs >> (outputInterval - 1);
     const ULONG     inputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * inputPacketsPerMs;
     const ULONG     outputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * outputPacketsPerMs;
-    const ULONG     numIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber;
+    const ULONG     numIrp = c_maxIrpNumber;
     bool            safetyOffsetApplied = false;
     BUFFER_PROPERTY inRemainder{};
     BUFFER_PROPERTY outRemainder{};
@@ -2023,7 +2030,7 @@ void StreamObject::MixingEngineThreadMain(
 
             ULONG outProcessRemainder = 0;
 
-            while (outBuffersCount < (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp)
+            while (outBuffersCount < (c_maxIrpNumber - 1) * outputPacketsPerIrp)
             {
                 if (!safetyOffsetApplied)
                 {
@@ -2078,7 +2085,7 @@ void StreamObject::MixingEngineThreadMain(
                 if (hasInputIsochronousInterface)
                 {
                     // input enable
-                    ULONG outLimit = (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp;
+                    ULONG outLimit = (c_maxIrpNumber - 1) * outputPacketsPerIrp;
                     if (IsOutputPacketOverlapWithEstimatePosition(outLimit, inputInterval, outputInterval))
                     {
                         // Prevents OUT processing from going around once the buffer and reaching the currently processed position
@@ -2176,9 +2183,9 @@ void StreamObject::MixingEngineThreadMain(
 
         // Dropout Detection
         ULONG outMinOffsetFrame = m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame;
-        if (outMinOffsetFrame >= (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp)
+        if (outMinOffsetFrame >= (c_maxIrpNumber - 2) * outputPacketsPerIrp)
         {
-            outMinOffsetFrame = ((m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp) - 1;
+            outMinOffsetFrame = ((c_maxIrpNumber - 2) * outputPacketsPerIrp) - 1;
         }
 
         ULONG dpcOffset = outputPacketsPerIrp;
@@ -2329,7 +2336,7 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
     const ULONG     outputPacketsPerMs = m_deviceContext->FramesPerMs >> (outputInterval - 1);
     const ULONG     inputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * inputPacketsPerMs;
     const ULONG     outputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * outputPacketsPerMs;
-    const ULONG     numIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber;
+    const ULONG     numIrp = c_maxIrpNumber;
     bool            safetyOffsetApplied = false;
     BUFFER_PROPERTY inRemainder{};
     BUFFER_PROPERTY outRemainder{};
@@ -2459,7 +2466,7 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
 
             ULONG outProcessRemainder = 0;
 
-            while (outBuffersCount < (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp)
+            while (outBuffersCount < (c_maxIrpNumber - 1) * outputPacketsPerIrp)
             {
                 if (!safetyOffsetApplied)
                 {
@@ -2514,7 +2521,7 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
                 if (hasInputIsochronousInterface)
                 {
                     // input enable
-                    ULONG outLimit = (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp;
+                    ULONG outLimit = (c_maxIrpNumber - 1) * outputPacketsPerIrp;
                     if (IsOutputPacketOverlapWithEstimatePosition(outLimit, inputInterval, outputInterval))
                     {
                         // Prevents OUT processing from going around once the buffer and reaching the currently processed position
@@ -2576,9 +2583,9 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
 
         // Dropout Detection
         ULONG outMinOffsetFrame = m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame;
-        if (outMinOffsetFrame >= (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp)
+        if (outMinOffsetFrame >= (c_maxIrpNumber - 2) * outputPacketsPerIrp)
         {
-            outMinOffsetFrame = ((m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp) - 1;
+            outMinOffsetFrame = ((c_maxIrpNumber - 2) * outputPacketsPerIrp) - 1;
         }
 
         ULONG dpcOffset = outputPacketsPerIrp;
@@ -2686,7 +2693,7 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
     const ULONG     inputInterval = m_audioIsochronousEngine->GetInputInterfaceAndPipe().PipeInfo.Interval;
     const ULONG     inputPacketsPerMs = m_deviceContext->FramesPerMs >> (inputInterval - 1);
     const ULONG     inputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * inputPacketsPerMs;
-    const ULONG     numIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber;
+    const ULONG     numIrp = c_maxIrpNumber;
     BUFFER_PROPERTY inRemainder{};
     ULONGLONG       lastInProcessedPCUs = 0ULL;
     LARGE_INTEGER   timerExpired = {0};
@@ -2874,7 +2881,7 @@ void StreamObject::MixingEngineOutputThreadMainWithoutASIO(
     const ULONG     outputInterval = m_audioIsochronousEngine->GetOutputInterfaceAndPipe().PipeInfo.Interval;
     const ULONG     outputPacketsPerMs = m_deviceContext->FramesPerMs >> (outputInterval - 1);
     const ULONG     outputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * outputPacketsPerMs;
-    const ULONG     numIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber;
+    const ULONG     numIrp = c_maxIrpNumber;
     bool            safetyOffsetApplied = false;
     BUFFER_PROPERTY inRemainder{};
     BUFFER_PROPERTY outRemainder{};
@@ -2948,7 +2955,7 @@ void StreamObject::MixingEngineOutputThreadMainWithoutASIO(
         {
             ULONG outProcessRemainder = 0;
 
-            while (outBuffersCount < (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp)
+            while (outBuffersCount < (c_maxIrpNumber - 1) * outputPacketsPerIrp)
             {
                 if (!safetyOffsetApplied)
                 {
@@ -3002,9 +3009,9 @@ void StreamObject::MixingEngineOutputThreadMainWithoutASIO(
         }
 
         ULONG outMinOffsetFrame = m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame;
-        if (outMinOffsetFrame >= (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp)
+        if (outMinOffsetFrame >= (c_maxIrpNumber - 2) * outputPacketsPerIrp)
         {
-            outMinOffsetFrame = ((m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp) - 1;
+            outMinOffsetFrame = ((c_maxIrpNumber - 2) * outputPacketsPerIrp) - 1;
         }
 
         ULONG bytesPerBlock = m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;

@@ -243,6 +243,7 @@ class StreamObject
         _In_ PURB        urb,
         _In_ const ULONG startFrame,
         _In_ const ULONG numPackets,
+        _In_ const ULONG maxTransferSize,
         _In_ const ULONG lockDelayCount,
         _In_ LONG *      asyncPacketsCount,
         _In_ LONG *      syncPacketsCount
@@ -576,9 +577,9 @@ class StreamObject
     const PDEVICE_CONTEXT    m_deviceContext;
     AudioIsochronousEngine * m_audioIsochronousEngine{nullptr};
 
-    TransferObject *     m_inputTransferObject[UAC_MAX_IRP_NUMBER]{};
-    TransferObject *     m_outputTransferObject[UAC_MAX_IRP_NUMBER]{};
-    TransferObject *     m_transferObjectFeedback[UAC_MAX_IRP_NUMBER]{};
+    TransferObject *     m_inputTransferObject[UAC_MAX_QUEUED_IRP_NUMBER]{};
+    TransferObject *     m_outputTransferObject[UAC_MAX_QUEUED_IRP_NUMBER]{};
+    TransferObject *     m_transferObjectFeedback[UAC_MAX_QUEUED_IRP_NUMBER]{};
     MixingEngineThread * m_mixingEngineThread{nullptr};
 
     //
@@ -696,6 +697,7 @@ class StreamObject
     ULONG m_inputNextIrpIndex{0};
     ULONG m_outputNextIrpIndex{0};
 
+    // IrpNumber x ClassicFramesPerIrp never exceeds UAC_MAX_IRP_NUMBER x UAC_MAX_CLASSIC_FRAMES_PER_IRP (see UpdateFramesPerIrp).
     BUFFER_PROPERTY m_inputBuffers[UAC_MAX_IRP_NUMBER * UAC_MAX_CLASSIC_FRAMES_PER_IRP * 8]{};
     BUFFER_PROPERTY m_outputBuffers[UAC_MAX_IRP_NUMBER * UAC_MAX_CLASSIC_FRAMES_PER_IRP * 8]{};
 

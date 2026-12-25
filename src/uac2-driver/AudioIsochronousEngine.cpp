@@ -48,29 +48,31 @@ Environment:
 // Defines internal parameters corresponding to the specified ASIO Period Frames.
 // These parameters affect not only ASIO but also USB isochronous transfer settings,
 // and therefore influence the behavior of the ACX audio driver as well.
+// The last column keeps the USB 2.0 queue at MaxIrpNumber IRPs of the transfer length used before the
+// transfers were shortened, so that shorter transfers don't make streams more sensitive to late completions.
 //
 static const UAC_DRIVER_FLAGS g_DriverSettingsTable[] = {
-    {8192, {4, 4, 0xb0000008, 0x90000000}},
-    {4096, {4, 4, 0xb0000008, 0x90000000}},
-    {2048, {4, 4, 0xb0000008, 0x90000000}},
-    {1536, {4, 4, 0xb0000008, 0x90000000}},
-    {1024, {4, 4, 0xb0000008, 0x90000000}},
-    {768, {4, 4, 0xb0000008, 0x90000000}},
-    {512, {4, 4, 0xb0000007, 0x90000000}},
-    {384, {3, 3, 0xb0000006, 0x90000000}},
-    {256, {3, 2, 0xb0000003, 0x90000000}},
-    {192, {3, 1, 0xf0000010, 0x90000000}},
-    {128, {3, 1, 0xf0000010, 0x90000000}},
-    {96, {3, 1, 0xf000000c, 0x90000000}},
-    {64, {3, 1, 0xf000000c, 0x90000000}},
-    {48, {3, 1, 0xf000000c, 0x90000000}},
-    {32, {3, 1, 0xf000000c, 0x90000000}},
-    {24, {3, 1, 0xf000000c, 0x90000000}},
-    {16, {3, 1, 0xf000000c, 0x90000000}},
-    {12, {3, 1, 0xf000000c, 0x90000000}},
-    {8, {3, 1, 0xf000000c, 0x90000000}},
-    {4, {3, 1, 0xf000000c, 0x90000000}},
-    {0, {4, 4, 0xb0000007, 0x90000000}},
+    {8192, {4, 4, 0xb0000008, 0x90000000, 4}},
+    {4096, {4, 4, 0xb0000008, 0x90000000, 4}},
+    {2048, {4, 4, 0xb0000008, 0x90000000, 4}},
+    {1536, {4, 4, 0xb0000008, 0x90000000, 4}},
+    {1024, {4, 4, 0xb0000008, 0x90000000, 4}},
+    {768, {4, 4, 0xb0000008, 0x90000000, 4}},
+    {512, {4, 4, 0xb0000007, 0x90000000, 4}},
+    {384, {3, 3, 0xb0000006, 0x90000000, 3}},
+    {256, {3, 2, 0xb0000003, 0x90000000, 3}},
+    {192, {3, 1, 0xf0000010, 0x90000000, 3}},
+    {128, {3, 1, 0xf0000010, 0x90000000, 3}},
+    {96, {3, 1, 0xf000000c, 0x90000000, 2}},
+    {64, {3, 1, 0xf000000c, 0x90000000, 2}},
+    {48, {3, 1, 0xf000000c, 0x90000000, 1}},
+    {32, {3, 1, 0xf000000c, 0x90000000, 1}},
+    {24, {3, 1, 0xf000000c, 0x90000000, 1}},
+    {16, {3, 1, 0xf000000c, 0x90000000, 1}},
+    {12, {3, 1, 0xf000000c, 0x90000000, 1}},
+    {8, {3, 1, 0xf000000c, 0x90000000, 1}},
+    {4, {3, 1, 0xf000000c, 0x90000000, 1}},
+    {0, {4, 4, 0xb0000007, 0x90000000, 4}},
 };
 
 static const int g_SettingsCount = sizeof(g_DriverSettingsTable) / sizeof(g_DriverSettingsTable[0]);
@@ -1072,15 +1074,15 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
 
     if ((m_outputInterfaceAndPipe.Pipe != nullptr) && (m_inputInterfaceAndPipe.Pipe == nullptr))
     { // output only
-        m_streamObject = StreamObject::Create(m_deviceContext, this, StreamStatuses::OutputStable, StreamStatuses::OutputStreaming, (StreamStatuses)(toInt(StreamStatuses::OutputStable) | toInt(StreamStatuses::OutputStreaming)), m_audioStreamPropertySet.InternalParameters.MaxIrpNumber);
+        m_streamObject = StreamObject::Create(m_deviceContext, this, StreamStatuses::OutputStable, StreamStatuses::OutputStreaming, (StreamStatuses)(toInt(StreamStatuses::OutputStable) | toInt(StreamStatuses::OutputStreaming)), m_audioStreamPropertySet.IrpNumber);
     }
     else if ((m_outputInterfaceAndPipe.Pipe == nullptr) && (m_inputInterfaceAndPipe.Pipe != nullptr))
     { // input only
-        m_streamObject = StreamObject::Create(m_deviceContext, this, StreamStatuses::InputStable, StreamStatuses::InputStreaming, (StreamStatuses)(toInt(StreamStatuses::InputStable) | toInt(StreamStatuses::InputStreaming)), m_audioStreamPropertySet.InternalParameters.MaxIrpNumber);
+        m_streamObject = StreamObject::Create(m_deviceContext, this, StreamStatuses::InputStable, StreamStatuses::InputStreaming, (StreamStatuses)(toInt(StreamStatuses::InputStable) | toInt(StreamStatuses::InputStreaming)), m_audioStreamPropertySet.IrpNumber);
     }
     else
     {
-        m_streamObject = StreamObject::Create(m_deviceContext, this, StreamStatuses::IoStable, StreamStatuses::IoStreaming, StreamStatuses::IoSteady, m_audioStreamPropertySet.InternalParameters.MaxIrpNumber);
+        m_streamObject = StreamObject::Create(m_deviceContext, this, StreamStatuses::IoStable, StreamStatuses::IoStreaming, StreamStatuses::IoSteady, m_audioStreamPropertySet.IrpNumber);
     }
 
     RETURN_NTSTATUS_IF_TRUE_ACTION(m_streamObject == nullptr, status = STATUS_INSUFFICIENT_RESOURCES, status);
@@ -1102,6 +1104,7 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
 
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - FirstPacketLatency               = %u", m_audioStreamPropertySet.InternalParameters.FirstPacketLatency);
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - MaxIrpNumber                     = %u", m_audioStreamPropertySet.InternalParameters.MaxIrpNumber);
+    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - IrpNumber                        = %u", m_audioStreamPropertySet.IrpNumber);
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - ClassicFramesPerIrp              = %u", m_audioStreamPropertySet.InternalParameters.ClassicFramesPerIrp);
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - ClassicFramesPerIrp2;            = %u", m_audioStreamPropertySet.InternalParameters.ClassicFramesPerIrp2);
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - InputBufferOperationOffset;      = 0x%x", m_audioStreamPropertySet.InternalParameters.InputBufferOperationOffset);
@@ -1116,7 +1119,7 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
     m_streamObject->ResetIsoRequestCompletionTime();
     m_streamObject->SaveStartPCUs();
 
-    for (ULONG i = 0; i < m_audioStreamPropertySet.InternalParameters.MaxIrpNumber; i++)
+    for (ULONG i = 0; i < m_audioStreamPropertySet.IrpNumber; i++)
     {
         if (m_feedbackInterfaceAndPipe.Pipe != nullptr)
         {
@@ -1152,13 +1155,17 @@ NTSTATUS AudioIsochronousEngine::StartTransfer(
     ULONG    maxXferSize = 0;
     ULONG    isoPacketSize = 0;
     ULONG    numIsoPackets = 0;
+    PUCHAR   dataBuffer = nullptr;
+    ULONG    dataBufferSize = 0;
 
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
     IF_TRUE_ACTION_JUMP(streamObject == nullptr, status = STATUS_INVALID_PARAMETER, StartTransfer_Exit);
     IF_TRUE_ACTION_JUMP(m_contiguousMemory == nullptr, status = STATUS_INVALID_PARAMETER, StartTransfer_Exit);
-    IF_TRUE_ACTION_JUMP(!m_contiguousMemory->IsValid(index, direction), status = STATUS_INVALID_PARAMETER, StartTransfer_Exit);
+
+    dataBuffer = m_contiguousMemory->GetDataBuffer(index, m_audioStreamPropertySet.IrpNumber, direction, &dataBufferSize);
+    IF_TRUE_ACTION_JUMP(dataBuffer == nullptr, status = STATUS_INVALID_PARAMETER, StartTransfer_Exit);
 
     switch (direction)
     {
@@ -1203,13 +1210,26 @@ NTSTATUS AudioIsochronousEngine::StartTransfer(
         goto StartTransfer_Exit;
     }
 
+    // IRPs that share a slot each get a part of it. IN and feedback packets are laid out isoPacketSize apart, so they
+    // must fit in that part; OUT transfers are limited to maxXferSize when they are built.
+    if (maxXferSize > dataBufferSize)
+    {
+        maxXferSize = dataBufferSize;
+    }
+    if ((direction != IsoDirection::Out) && (((ULONGLONG)numIsoPackets * isoPacketSize) > maxXferSize))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%u packets of %u bytes exceed buffer size %u (direction %u), stream start rejected", numIsoPackets, isoPacketSize, maxXferSize, static_cast<ULONG>(direction));
+        status = STATUS_INVALID_BUFFER_SIZE;
+        goto StartTransfer_Exit;
+    }
+
     TransferObject * transferObject = streamObject->GetTransferObject(index, direction);
     IF_TRUE_ACTION_JUMP(transferObject != nullptr, status = STATUS_INVALID_DEVICE_STATE, StartTransfer_Exit);
 
     transferObject = TransferObject::Create(m_deviceContext, this, streamObject, index, direction);
     IF_TRUE_ACTION_JUMP(transferObject == nullptr, status = STATUS_INSUFFICIENT_RESOURCES, StartTransfer_Exit);
 
-    status = transferObject->AttachDataBuffer(m_contiguousMemory->GetDataBuffer(index, direction), numIsoPackets, isoPacketSize, maxXferSize);
+    status = transferObject->AttachDataBuffer(dataBuffer, numIsoPackets, isoPacketSize, maxXferSize);
     if (!NT_SUCCESS(status))
     {
         transferObject->Release();
@@ -1227,6 +1247,8 @@ NTSTATUS AudioIsochronousEngine::StartTransfer(
     }
     else
     {
+        // Each IRP skips lockDelayCount completions, so the time skipped is lockDelayCount x the queued time. Dividing by
+        // MaxIrpNumber rather than IrpNumber keeps that time the same when more, shorter IRPs are queued.
         switch (direction)
         {
         case IsoDirection::In:
@@ -5188,6 +5210,7 @@ NTSTATUS AudioIsochronousEngine::UpdateFramesPerIrp(
 )
 {
     NTSTATUS status = STATUS_INVALID_PARAMETER;
+    ULONG    queuedFramesPerIrp2 = 0;
 
     PAGED_CODE();
 
@@ -5202,15 +5225,18 @@ NTSTATUS AudioIsochronousEngine::UpdateFramesPerIrp(
 
             m_audioStreamPropertySet.InternalParameters.ClassicFramesPerIrp = g_DriverSettingsTable[bufferSizeIndex].Parameter.ClassicFramesPerIrp;
             m_audioStreamPropertySet.InternalParameters.ClassicFramesPerIrp2 = g_DriverSettingsTable[bufferSizeIndex].Parameter.ClassicFramesPerIrp2;
+            queuedFramesPerIrp2 = g_DriverSettingsTable[bufferSizeIndex].Parameter.QueuedFramesPerIrp2;
             status = STATUS_SUCCESS;
             break;
         }
     }
 
+    ULONG queuedFramesPerIrp = 0;
     if (m_deviceContext->IsDeviceHighSpeed || m_deviceContext->IsDeviceSuperSpeed)
     {
         // USB 2.0 or USB 3.0
         m_audioStreamPropertySet.ClassicFramesPerIrp = m_audioStreamPropertySet.InternalParameters.ClassicFramesPerIrp2;
+        queuedFramesPerIrp = queuedFramesPerIrp2;
     }
     else
     {
@@ -5221,6 +5247,26 @@ NTSTATUS AudioIsochronousEngine::UpdateFramesPerIrp(
     {
         m_audioStreamPropertySet.ClassicFramesPerIrp = 1;
     }
+
+    //
+    // Shorter transfers leave less audio queued at the host controller for the same number of IRPs, so a late
+    // completion can drain the queue. Queue more IRPs to keep at least MaxIrpNumber x queuedFramesPerIrp frames
+    // queued. The IRPs share the MaxIrpNumber contiguous memory slots, each of which holds
+    // UAC_MAX_CLASSIC_FRAMES_PER_IRP frames.
+    //
+    const ULONG maxIrpNumber = m_audioStreamPropertySet.InternalParameters.MaxIrpNumber;
+    const ULONG classicFramesPerIrp = m_audioStreamPropertySet.ClassicFramesPerIrp;
+    ULONG       irpNumber = maxIrpNumber;
+    if (queuedFramesPerIrp > classicFramesPerIrp)
+    {
+        irpNumber = ((maxIrpNumber * queuedFramesPerIrp) + classicFramesPerIrp - 1) / classicFramesPerIrp;
+    }
+    const ULONG irpsPerSlot = max(UAC_MAX_CLASSIC_FRAMES_PER_IRP / classicFramesPerIrp, 1UL);
+    irpNumber = min(irpNumber, maxIrpNumber * irpsPerSlot);
+    irpNumber = min(irpNumber, (ULONG)UAC_MAX_QUEUED_IRP_NUMBER);
+    m_audioStreamPropertySet.IrpNumber = irpNumber;
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "IrpNumber %u (MaxIrpNumber %u, frames per IRP %u, queued frames per IRP %u)", irpNumber, maxIrpNumber, classicFramesPerIrp, queuedFramesPerIrp);
 
     return status;
 }
