@@ -3,6 +3,24 @@
 
 #pragma once
 
+// The IN completion marks the end of the transfer, not its start.
+struct IsoCaptureTime
+{
+    ULONGLONG EndQpc;
+    ULONGLONG PeriodQpc;
+    ULONG     Bytes;
+
+    ULONGLONG At(ULONG offset) const
+    {
+        if ((offset >= Bytes) || (PeriodQpc > EndQpc))
+        {
+            return EndQpc;
+        }
+        // Split the product so even a long completion gap can't overflow.
+        return EndQpc - PeriodQpc + (PeriodQpc / Bytes) * offset + (PeriodQpc % Bytes) * offset / Bytes;
+    }
+};
+
 // One IN transfer slot. The controller can start filling it again before
 // the next completion. Keep the last completion and the mixer's current
 // selection separate from the next USB write, even if the mixer stalls.
@@ -23,14 +41,17 @@ class IsoCaptureBuffers
         return m_write;
     }
 
-    void Publish()
+    IsoCaptureTime Publish(IsoCaptureTime time)
     {
+        const auto retired = m_latestTime;
+        m_latestTime = time;
         m_latest = m_write;
         m_write = (m_write + 1) % Count;
         if (m_write == m_reader)
         {
             m_write = (m_write + 1) % Count;
         }
+        return retired;
     }
 
     bool SelectForMixer(LONGLONG wake)
@@ -45,15 +66,23 @@ class IsoCaptureBuffers
         {
             m_readerWake = wake;
             m_reader = m_latest;
+            m_readerTime = m_latestTime;
         }
         return m_reader == m_latest;
     }
 
+    const IsoCaptureTime & MixerTime() const
+    {
+        return m_readerTime;
+    }
+
   private:
-    ULONG    m_write{0};
-    ULONG    m_latest{Count};
-    ULONG    m_reader{Count};
-    LONGLONG m_readerWake{-1};
+    ULONG          m_write{0};
+    ULONG          m_latest{Count};
+    ULONG          m_reader{Count};
+    LONGLONG       m_readerWake{-1};
+    IsoCaptureTime m_latestTime{};
+    IsoCaptureTime m_readerTime{};
 };
 
 // Mixer-side position in one USB pipe. Packet lengths can change on every

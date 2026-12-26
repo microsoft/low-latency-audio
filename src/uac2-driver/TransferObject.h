@@ -165,7 +165,12 @@ class TransferObject
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
-    void RecordIsoPacketLength();
+    IsoCaptureTime RecordIsoPacketLength();
+
+    const IsoCaptureTime & GetCaptureTime() const
+    {
+        return m_captureBuffers.MixerTime();
+    }
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG

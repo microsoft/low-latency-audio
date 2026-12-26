@@ -1450,9 +1450,8 @@ NTSTATUS AudioIsochronousEngine::ProcessTransferIn(
 
     ULONG transferredBytesInThisIrp = 0;
     ULONG invalidPacket = 0;
-    const ULONG expiredBytes = transferObject->GetTransferredBytesInThisIrp();
     // The mixer, sample counters and implicit feedback must use the same lengths.
-    transferObject->RecordIsoPacketLength();
+    const auto retired = transferObject->RecordIsoPacketLength();
     status = transferObject->UpdateTransferredBytesInThisIrp(transferredBytesInThisIrp, &invalidPacket);
     ULONG transferredSamplesInThisIrp = transferredBytesInThisIrp / m_audioStreamPropertySet.InputProperty.BytesPerBlock;
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "in frame %u : transfer bytes in this irp = %d", transferObject->GetStartFrame(), transferredBytesInThisIrp);
@@ -1462,7 +1461,7 @@ NTSTATUS AudioIsochronousEngine::ProcessTransferIn(
         streamObject->ReportAudioLoss();
         m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::AudioPacketLoss, toULONG(IsoDirection::In));
     }
-    streamObject->UpdateCompletedPacket(TRUE, transferObject->GetIndex(), transferObject->GetNumberOfPacketsInThisIrp(), expiredBytes);
+    streamObject->UpdateCompletedPacket(TRUE, transferObject->GetIndex(), transferObject->GetNumberOfPacketsInThisIrp(), retired.Bytes, retired.EndQpc);
 
     bool isLockDelay = transferObject->DecrementLockDelayCount();
 

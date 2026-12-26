@@ -107,7 +107,8 @@ void CaptureDuringResubmission()
 
     ULONG last = buffers.WriteIndex();
     samples[last] = 1;
-    buffers.Publish();
+    const auto first = buffers.Publish({100, 0, 48});
+    CHECK(!first.EndQpc && !first.Bytes);
     for (LONGLONG wake = 1; wake <= 12; ++wake)
     {
         // The next transfer may start writing before the mixer selects the
@@ -116,17 +117,37 @@ void CaptureDuringResubmission()
         const ULONG value = samples[selected];
         samples[buffers.WriteIndex()] = value + 1;
         CHECK(buffers.SelectForMixer(wake) && samples[selected] == value);
+        const auto & time = buffers.MixerTime();
+        CHECK(time.EndQpc == value * 100);
         CHECK(buffers.SelectForMixer(wake));
         for (ULONG i = 1; i <= 8; ++i)
         {
             last = buffers.WriteIndex();
             samples[last] = value + i;
-            buffers.Publish();
+            const auto retired = buffers.Publish({(value + i) * 100, 100, 48 + i});
             CHECK(!buffers.SelectForMixer(wake));
             CHECK(buffers.WriteIndex() != last && buffers.WriteIndex() != selected);
             CHECK(samples[selected] == value);
+            CHECK(retired.EndQpc == (value + i - 1) * 100);
+            CHECK(time.EndQpc == value * 100);
+            CHECK(time.Bytes == (wake == 1 ? 48UL : 56UL));
         }
     }
+}
+
+void CaptureTimestamps()
+{
+    // The RT packet starts and ends inside two completed USB transfers.
+    const IsoCaptureTime start{11000, 1000, 384};
+    const IsoCaptureTime end{21000, 1000, 376};
+    CHECK(start.At(0) == 10000);
+    CHECK(start.At(288 + 4 * 8) == 10833);
+    CHECK(end.At(96) == 20255);
+    CHECK(end.At(376) == 21000 && end.At(384) == 21000);
+    CHECK((IsoCaptureTime{1000, 0, 384}.At(8) == 1000));
+    CHECK((IsoCaptureTime{1000, 1250, 384}.At(8) == 1000));
+    CHECK((IsoCaptureTime{1000, 250, 0}.At(0) == 1000));
+    CHECK((IsoCaptureTime{1ULL << 63, 1ULL << 63, 4}.At(3) == 3ULL << 61));
 }
 
 void WindowsStartupLead()
@@ -244,6 +265,7 @@ int main()
         EarlyAndInlineCompletions(depth);
     }
     CaptureDuringResubmission();
+    CaptureTimestamps();
     WindowsStartupLead();
     PartialPacketAtDeadline();
     OutputInFlight();

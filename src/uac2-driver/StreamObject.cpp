@@ -1108,10 +1108,11 @@ void StreamObject::GetCompletedPacket(
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
 void StreamObject::UpdateCompletedPacket(
-    bool  isInput,
-    ULONG index,
-    ULONG numberOfPackets,
-    ULONG expiredBytes
+    bool      isInput,
+    ULONG     index,
+    ULONG     numberOfPackets,
+    ULONG     expiredBytes,
+    ULONGLONG expiredInputQpc
 )
 {
     ULONG currentPacketNumber = 0;
@@ -1124,6 +1125,7 @@ void StreamObject::UpdateCompletedPacket(
         currentPacketNumber = (ULONG)((m_inputCompletedPacket / numberOfPackets) % c_maxIrpNumber);
         m_inputCompletedPacket += numberOfPackets;
         m_completionSnapshot.InputTimeUs = m_completions[toInt(IsoDirection::In)].LastTimeUs();
+        m_completionSnapshot.ExpiredInputQpc = expiredInputQpc;
         m_completionSnapshot.ExpiredInputBytes += expiredBytes;
     }
     else
@@ -1225,6 +1227,7 @@ ULONG StreamObject::PrepareExpiredPackets(
     const ULONG  index = (ULONG)((processed / packetsPerIrp - 1) % c_maxIrpNumber);
     auto *       buffers = input ? m_inputBuffers : m_outputBuffers;
     ULONG        count = 0;
+    ULONG        inputBytes = 0;
 
     if (input)
     {
@@ -1240,7 +1243,12 @@ ULONG StreamObject::PrepareExpiredPackets(
         auto & buffer = buffers[count++];
         buffer = {};
         buffer.Irp = index;
-        buffer.TransferObject = input ? m_inputTransferObject[index] : m_outputTransferObject[index];
+        buffer.TransferObject = input ? nullptr : m_outputTransferObject[index];
+        if (input)
+        {
+            buffer.TotalProcessedBytesSoFar = inputBytes;
+            inputBytes += bytes;
+        }
         buffer.Buffer = m_gapPacket;
         buffer.Length = bytes;
         bufferedPosition += bytes / bytesPerFrame;
@@ -1985,10 +1993,17 @@ void StreamObject::MixingEngineThreadMain(
             }
         }
 
+        IsoCaptureTime missingInput{};
         if (isProcessIo)
         {
             if (inputCursor.MissingBytes)
             {
+                // Silence covers the retired audio, not the new data in the same slots.
+                const auto & properties = m_audioIsochronousEngine->GetAudioStreamPropertySet();
+                missingInput.EndQpc = snapshot.ExpiredInputQpc;
+                missingInput.Bytes = (ULONG)min(inputCursor.MissingBytes, MAXULONG);
+                const ULONG frames = missingInput.Bytes / properties.InputProperty.BytesPerBlock;
+                missingInput.PeriodQpc = frames * (ULONGLONG)deviceContext->PerformanceCounterFrequency.QuadPart / properties.AudioProperty.SampleRate;
                 const LONGLONG ready = m_asioReadyPosition + m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod();
                 inBuffersCount = PrepareExpiredPackets(true, inputCursor, m_inputAsioBufferedPosition, ready, inputPacketsPerIrp);
             }
@@ -2237,7 +2252,7 @@ void StreamObject::MixingEngineThreadMain(
                                 m_inputBuffers[bufIndex].Buffer + m_inputBuffers[bufIndex].Offset,
                                 m_inputBuffers[bufIndex].Length,
                                 m_inputBuffers[bufIndex].TotalProcessedBytesSoFar,
-                                m_inputBuffers[bufIndex].TransferObject,
+                                m_inputBuffers[bufIndex].TransferObject ? m_inputBuffers[bufIndex].TransferObject->GetCaptureTime() : missingInput,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerSample /* ex: 3 */,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.ValidBitsPerSample /* ex: 24*/,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.UsbChannels
@@ -2577,7 +2592,7 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
                                 m_inputBuffers[bufIndex].Buffer + m_inputBuffers[bufIndex].Offset,
                                 m_inputBuffers[bufIndex].Length,
                                 m_inputBuffers[bufIndex].TotalProcessedBytesSoFar,
-                                m_inputBuffers[bufIndex].TransferObject,
+                                m_inputBuffers[bufIndex].TransferObject->GetCaptureTime(),
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerSample /* ex: 3 */,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.ValidBitsPerSample /* ex: 24*/,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.UsbChannels
@@ -2793,7 +2808,7 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
                                 m_inputBuffers[bufIndex].Buffer + m_inputBuffers[bufIndex].Offset,
                                 m_inputBuffers[bufIndex].Length,
                                 m_inputBuffers[bufIndex].TotalProcessedBytesSoFar,
-                                m_inputBuffers[bufIndex].TransferObject,
+                                m_inputBuffers[bufIndex].TransferObject->GetCaptureTime(),
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerSample /* ex: 3 */,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.ValidBitsPerSample /* ex: 24*/,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.UsbChannels

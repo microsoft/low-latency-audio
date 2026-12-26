@@ -282,10 +282,11 @@ class StreamObject
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
     void UpdateCompletedPacket(
-        _In_ bool  isInput,
-        _In_ ULONG index,
-        _In_ ULONG numberOfPackets,
-        _In_ ULONG expiredBytes
+        _In_ bool      isInput,
+        _In_ ULONG     index,
+        _In_ ULONG     numberOfPackets,
+        _In_ ULONG     expiredBytes,
+        _In_ ULONGLONG expiredInputQpc = 0
     );
 
     __drv_maxIRQL(DISPATCH_LEVEL)
@@ -449,6 +450,7 @@ class StreamObject
     {
         ULONGLONG InputTimeUs;
         ULONGLONG OutputTimeUs;
+        ULONGLONG ExpiredInputQpc;
         LONGLONG  ExpiredInputBytes;
         LONGLONG  ExpiredOutputBytes;
     };

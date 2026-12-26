@@ -1268,7 +1268,7 @@ TransferObject::UpdateTransferredBytesInThisIrp(ULONG & transferredBytesInThisIr
 
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
-void TransferObject::RecordIsoPacketLength()
+IsoCaptureTime TransferObject::RecordIsoPacketLength()
 {
     ULONG totalProcessedBytes = 0;
     const ULONG bytesPerBlock = m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock;
@@ -1292,9 +1292,10 @@ void TransferObject::RecordIsoPacketLength()
         m_isoPacketLength[i] = length;
         totalProcessedBytes += length;
     }
-    m_captureBuffers.Publish();
+    const auto retired = m_captureBuffers.Publish({m_qpcPosition, m_periodQPCPosition, totalProcessedBytes});
     ++m_packetGeneration;
     WdfSpinLockRelease(m_spinLock);
+    return retired;
 }
 
 _Use_decl_annotations_
