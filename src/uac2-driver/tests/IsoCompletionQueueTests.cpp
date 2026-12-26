@@ -105,6 +105,30 @@ void PartialPacketAtDeadline()
     CHECK(cursor.MissingBytes == 0);
 }
 
+void OutputInFlight()
+{
+    IsoPacketCursor cursor{};
+    LONGLONG processed = 80;
+    CHECK(!cursor.PastOutputDeadline(processed, 80, 8, 125, 0, 300));
+    CHECK(!cursor.PastOutputDeadline(processed, 80, 8, 125, 1000, 900));
+    CHECK(!cursor.PastOutputDeadline(processed, 80, 8, 125, 1000, 1125));
+    CHECK(cursor.PastOutputDeadline(processed, 80, 8, 125, 1000, 1126));
+    CHECK(!cursor.PastOutputDeadline(processed, 80, 8, 125, 1000, 2000));
+    CHECK(!cursor.PastOutputDeadline(processed, 88, 8, 125, 1000, 1500));
+    CHECK(!cursor.PastOutputDeadline(processed, 72, 8, 125, 1000, 1500));
+
+    // Finish one packet, then leave part of the next for another callback.
+    CHECK(cursor.Take(48, 64) == 48);
+    CHECK(cursor.Take(48, 16) == 16);
+    processed += 2;
+    CHECK(!cursor.PastOutputDeadline(processed, 80, 8, 125, 1000, 1250));
+    CHECK(cursor.PastOutputDeadline(processed, 80, 8, 125, 1000, 1251));
+    CHECK(!cursor.PastOutputDeadline(processed, 80, 4, 250, 1000, 1251));
+    CHECK(cursor.PastOutputDeadline(processed, 80, 4, 250, 1000, 1501));
+    CHECK(cursor.Expire(88, 8 * 48, processed));
+    CHECK(cursor.MissingBytes == 8 * 48 - 64);
+}
+
 void RecycledPacketLengths()
 {
     // Four eight-packet transfers. A six-frame packet on one lap can
@@ -164,6 +188,7 @@ int main()
         EarlyAndInlineCompletions(depth);
     }
     PartialPacketAtDeadline();
+    OutputInFlight();
     RecycledPacketLengths();
     CatchUpAtFractionalRate();
 }

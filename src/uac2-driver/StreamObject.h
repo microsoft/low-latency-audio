@@ -447,7 +447,8 @@ class StreamObject
 
     struct CompletionSnapshot
     {
-        ULONGLONG LastTimeUs;
+        ULONGLONG InputTimeUs;
+        ULONGLONG OutputTimeUs;
         LONGLONG  ExpiredInputBytes;
         LONGLONG  ExpiredOutputBytes;
     };
@@ -671,9 +672,8 @@ class StreamObject
     LONGLONG m_outputSyncPacket{0LL};
     LONGLONG m_outputProcessedPacket{0LL};
 
-    LONGLONG m_expiredInputBytes{0};
-    LONGLONG m_expiredOutputBytes{0};
-    UCHAR    m_gapPacket[UAC_DEFAULT_MAX_PACKET_SIZE]{};
+    CompletionSnapshot m_completionSnapshot{};
+    UCHAR              m_gapPacket[UAC_DEFAULT_MAX_PACKET_SIZE]{};
 
     LONGLONG m_asioReadyPosition{0LL};
     LONGLONG m_threadWakeUpCount{0LL};

@@ -53,6 +53,20 @@ struct IsoPacketCursor
         return (MissingBytes == 0) && (NextPacket(processed) >= firstAvailable + packetsPerIrp);
     }
 
+    // The controller can consume part of OUT before completing the transfer.
+    // Estimate only within the next transfer, allowing the entire packet interval.
+    // Only Expire can retire packets or change the byte count.
+    bool PastOutputDeadline(LONGLONG processed, LONGLONG completed, ULONG packetsPerIrp, ULONG packetUs, ULONGLONG completedUs, ULONGLONG nowUs) const
+    {
+        const LONGLONG lead = NextPacket(processed) - completed;
+        if ((lead < 0) || (lead >= packetsPerIrp) || !completedUs || (nowUs <= completedUs))
+        {
+            return false;
+        }
+        const ULONGLONG elapsedUs = nowUs - completedUs;
+        return (elapsedUs > (ULONGLONG)(lead + 1) * packetUs) && (elapsedUs < (ULONGLONG)packetsPerIrp * packetUs);
+    }
+
     // Consume the gap only as the host releases buffers, even if several
     // rings expired while it was in a callback.
     ULONG TakeMissing(LONGLONG creditFrames, ULONG bytesPerFrame, ULONG maxFrames)

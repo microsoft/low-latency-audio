@@ -1081,10 +1081,7 @@ void StreamObject::GetCompletedPacket(
     outCompletedPacket = m_outputCompletedPacket;
     if (snapshot != nullptr)
     {
-        const auto direction = m_audioIsochronousEngine->HasInputIsochronousInterface() ? IsoDirection::In : IsoDirection::Out;
-        snapshot->LastTimeUs = m_completions[toInt(direction)].LastTimeUs();
-        snapshot->ExpiredInputBytes = m_expiredInputBytes;
-        snapshot->ExpiredOutputBytes = m_expiredOutputBytes;
+        *snapshot = m_completionSnapshot;
     }
     WdfSpinLockRelease(m_packetSpinLock);
 }
@@ -1126,13 +1123,15 @@ void StreamObject::UpdateCompletedPacket(
     {
         currentPacketNumber = (ULONG)((m_inputCompletedPacket / numberOfPackets) % c_maxIrpNumber);
         m_inputCompletedPacket += numberOfPackets;
-        m_expiredInputBytes += expiredBytes;
+        m_completionSnapshot.InputTimeUs = m_completions[toInt(IsoDirection::In)].LastTimeUs();
+        m_completionSnapshot.ExpiredInputBytes += expiredBytes;
     }
     else
     {
         currentPacketNumber = (ULONG)((m_outputCompletedPacket / numberOfPackets) % c_maxIrpNumber);
         m_outputCompletedPacket += numberOfPackets;
-        m_expiredOutputBytes += expiredBytes;
+        m_completionSnapshot.OutputTimeUs = m_completions[toInt(IsoDirection::Out)].LastTimeUs();
+        m_completionSnapshot.ExpiredOutputBytes += expiredBytes;
         if (!m_audioIsochronousEngine->HasInputIsochronousInterface())
         {
             m_inputCompletedPacket = m_outputCompletedPacket;
@@ -1766,6 +1765,13 @@ void StreamObject::MixingEngineThreadMain(
     PDEVICE_CONTEXT deviceContext
 )
 {
+    enum class RingLoss
+    {
+        None,
+        Estimated,
+        Confirmed
+    };
+
     ULONGLONG       currentTimePCUs = 0ULL;
     ULONGLONG       currentTimePC = 0ULL;
     const bool      hasInputIsochronousInterface = m_audioIsochronousEngine->HasInputIsochronousInterface();
@@ -1774,13 +1780,14 @@ void StreamObject::MixingEngineThreadMain(
     const ULONG     outputInterval = m_audioIsochronousEngine->GetOutputInterfaceAndPipe().PipeInfo.Interval;
     const ULONG     inputPacketsPerMs = hasInputIsochronousInterface ? m_deviceContext->FramesPerMs >> (inputInterval - 1) : 0;
     const ULONG     outputPacketsPerMs = hasOutputIsochronousInterface ? m_deviceContext->FramesPerMs >> (outputInterval - 1) : 0;
+    const ULONG     outputPacketUs = outputPacketsPerMs ? 1000 / outputPacketsPerMs : 0;
     const ULONG     inputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * inputPacketsPerMs;
     const ULONG     outputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * outputPacketsPerMs;
     const ULONG     numIrp = c_maxIrpNumber;
     bool            safetyOffsetApplied = false;
     IsoPacketCursor inputCursor{};
     IsoPacketCursor outputCursor{};
-    bool            ringLoss = false;
+    RingLoss        ringLoss = RingLoss::None;
     ULONGLONG       lastAsioNotifyPCUs = 0ULL;
     ULONGLONG       lastWarnedCompletionUs = 0;
     ULONGLONG       lastInProcessedPCUs = 0ULL;
@@ -1870,7 +1877,7 @@ void StreamObject::MixingEngineThreadMain(
         m_audioIsochronousEngine->AcquireAsioWaitLock();
         CompletionSnapshot snapshot{};
         GetCompletedPacket(inCompletedPacket, outCompletedPacket, &snapshot);
-        const ULONGLONG lastCompletionUs = snapshot.LastTimeUs;
+        const ULONGLONG lastCompletionUs = hasInputIsochronousInterface ? snapshot.InputTimeUs : snapshot.OutputTimeUs;
         if ((streamStatus == c_ioSteady) && lastCompletionUs && (lastCompletionUs != lastWarnedCompletionUs) &&
             (currentTimePCUs > lastCompletionUs) && (currentTimePCUs - lastCompletionUs > CompletionWarningThresholdUs()))
         {
@@ -1943,7 +1950,7 @@ void StreamObject::MixingEngineThreadMain(
         {
             inputCursor.MissingBytes = 0;
             outputCursor.MissingBytes = 0;
-            ringLoss = false;
+            ringLoss = RingLoss::None;
         }
         else
         {
@@ -1954,7 +1961,7 @@ void StreamObject::MixingEngineThreadMain(
             const LONGLONG nextOutput = outputCursor.NextPacket(m_outputProcessedPacket);
             const bool overrun = inputCursor.Expire(oldestInput, snapshot.ExpiredInputBytes, m_inputProcessedPacket);
             const bool underrun = hasOutputIsochronousInterface && outputCursor.Expire(outCompletedPacket, snapshot.ExpiredOutputBytes, m_outputProcessedPacket);
-            if (!ringLoss && (overrun || underrun))
+            if ((ringLoss != RingLoss::Confirmed) && (overrun || underrun))
             {
                 if (underrun)
                 {
@@ -1965,13 +1972,16 @@ void StreamObject::MixingEngineThreadMain(
                     TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "USB input overrun: next packet %lld, oldest %lld, missing %lld bytes", nextInput, oldestInput, inputCursor.MissingBytes);
                 }
                 deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::BufferOverrun, toULONG(underrun ? IsoDirection::Out : IsoDirection::In));
-                m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
-                ringLoss = true;
+                if (ringLoss == RingLoss::None)
+                {
+                    m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
+                }
+                ringLoss = RingLoss::Confirmed;
             }
-            else if (ringLoss && inputCursor.HasTransferInHand(m_inputProcessedPacket, oldestInput, inputPacketsPerIrp) &&
+            else if ((ringLoss != RingLoss::None) && inputCursor.HasTransferInHand(m_inputProcessedPacket, oldestInput, inputPacketsPerIrp) &&
                      (!hasOutputIsochronousInterface || outputCursor.HasTransferInHand(m_outputProcessedPacket, outCompletedPacket, outputPacketsPerIrp)))
             {
-                ringLoss = false;
+                ringLoss = RingLoss::None;
             }
         }
 
@@ -2129,6 +2139,14 @@ void StreamObject::MixingEngineThreadMain(
                 {
                     outLoopExitReason = PacketLoopReason::ExitLoopPacketUnavailable;
                     break;
+                }
+                // Test the first actual write, not a wake while waiting for host credit.
+                if (trackDeadlines && (ringLoss == RingLoss::None) && !outBuffersCount && buffer.Length &&
+                    outputCursor.PastOutputDeadline(m_outputProcessedPacket, outCompletedPacket, outputPacketsPerIrp, outputPacketUs, snapshot.OutputTimeUs, currentTimePCUs))
+                {
+                    TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Estimated ASIO output underrun at sample %lld: next packet %lld, completed %lld, elapsed %llu us", m_outputAsioBufferedPosition, outputCursor.NextPacket(m_outputProcessedPacket), outCompletedPacket, currentTimePCUs - snapshot.OutputTimeUs);
+                    m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
+                    ringLoss = RingLoss::Estimated;
                 }
                 if (!outputCursor.Offset)
                 {

@@ -10,7 +10,9 @@ cl /nologo /W4 /WX /EHsc tests\IsoCompletionQueueTests.cpp && IsoCompletionQueue
 
 The test checks that a late transfer doesn't change the order of the next USB requests or move their timestamps backward. It also covers completions during startup and inside a send, plus recovery when the mixer misses part of a packet or several trips around the USB ring.
 
-The driver reports an ASIO overload when audio packets fail, need replacement, or pass their deadline in the ring. A long completion interval or low output lead alone is a timing warning, not proof that audio was lost. Hosts must opt in with `future(kAsioCanReportOverload, nullptr)` to receive `kAsioOverload`.
+The driver reports an ASIO overload when audio packets fail, need replacement, or pass their deadline in the ring. Hosts must opt in with `future(kAsioCanReportOverload, nullptr)` to receive `kAsioOverload`.
+
+The USB controller can read an output packet before it reports the whole transfer complete. If the mixer starts writing after that packet's full time slot has passed, the driver reports an estimated underrun. It uses the last output completion and the endpoint's packet interval, and never estimates beyond one transfer. Only confirmed losses change the byte counts. A long completion interval or low output lead alone is a timing warning, not an overload.
 
 ## Checking ASIO startup during Windows playback
 
