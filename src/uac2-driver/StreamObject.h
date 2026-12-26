@@ -442,10 +442,6 @@ class StreamObject
         _In_ ULONG wakeupDiffPCUs
     );
 
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    bool IsOverrideIgnoreEstimation();
-
     struct CompletionSnapshot
     {
         ULONGLONG InputTimeUs;
@@ -476,7 +472,8 @@ class StreamObject
         _In_ const LONGLONG inCompletedPacket,
         _In_ const ULONG    usbBusTimeDiff,
         _In_ const ULONG    packetsPerIrp,
-        _In_ const ULONG    packetsPerMs
+        _In_ const ULONG    packetsPerMs,
+        _In_ bool           useCompletedInput = false
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)

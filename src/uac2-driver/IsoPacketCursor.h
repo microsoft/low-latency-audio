@@ -99,6 +99,14 @@ struct IsoPacketCursor
         return processed - (Offset ? 1 : 0);
     }
 
+    static LONGLONG WindowsInputTarget(LONGLONG completed, LONGLONG processedWithOffset, ULONG packetsPerIrp, ULONG depth)
+    {
+        // OUT can fill at most depth - 1 transfers per wake. Advancing IN
+        // farther after a stall would permanently reduce the playback lead.
+        const LONGLONG limit = processedWithOffset + (depth - 1) * packetsPerIrp;
+        return completed < limit ? completed : limit;
+    }
+
     static LONGLONG WindowsOutputTarget(LONGLONG inputFrame, ULONG framesPerIrp, ULONG depth, ULONG offsetFrames)
     {
         // Capture may advance while the initial fill waits for room. Keep

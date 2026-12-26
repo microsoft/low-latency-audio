@@ -1052,23 +1052,6 @@ StreamObject::EstimateUSBBusTime(
 }
 
 _Use_decl_annotations_
-PAGED_CODE_SEG
-bool StreamObject::IsOverrideIgnoreEstimation()
-{
-    bool overrideIgnoreEstimation = false;
-
-    PAGED_CODE();
-
-    ASSERT(m_mixingEngineThread != nullptr);
-
-    // if(m_audioIsochronousEngine->GetAsioBufferObject() != nullptr && (m_mixingEngineThread->GetCurrentTimerResolution * 2) > (m_audioIsochronousEngine->GetAsioBufferObject().BufferPeriod * 10000000 / m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleRate)){
-    // 	overrideIgnoreEstimation = true;
-    // }
-
-    return overrideIgnoreEstimation;
-}
-
-_Use_decl_annotations_
 NONPAGED_CODE_SEG
 void StreamObject::GetCompletedPacket(
     LONGLONG &           inCompletedPacket,
@@ -1154,16 +1137,18 @@ void StreamObject::DeterminePacket(
     const LONGLONG inCompletedPacket,
     const ULONG    usbBusTimeDiff,
     const ULONG    packetsPerIrp,
-    const ULONG    packetsPerMs
+    const ULONG    packetsPerMs,
+    bool           useCompletedInput
 )
 {
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, %llu, %u, %u, %u", inCompletedPacket, usbBusTimeDiff, packetsPerIrp, packetsPerMs);
 
-    if (IsOverrideIgnoreEstimation())
+    if (useCompletedInput)
     {
-        // Ignore callback time calculations entirely and process all INs as soon as they are recognized
-        m_inputSyncPacket = m_inputEstimatedPacket = inCompletedPacket;
+        const LONGLONG position = m_inputProcessedPacket + m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame;
+        m_inputSyncPacket = inCompletedPacket;
+        m_inputEstimatedPacket = IsoPacketCursor::WindowsInputTarget(inCompletedPacket, position, packetsPerIrp, c_maxIrpNumber);
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " -  In sync packet %llu, estimated packet %llu, completed packet %llu", m_inputSyncPacket, m_inputEstimatedPacket, inCompletedPacket);
     }
     else if (m_inputSyncPacket == inCompletedPacket)
@@ -1944,9 +1929,13 @@ void StreamObject::MixingEngineThreadMain(
             }
         }
 
-        // Analyze and decide which packets to use.
-        // The determined packet will be recorded in StreamObject::m_inputEstimatedPacket.
-        DeterminePacket(inCompletedPacket, usbBusTimeDiff, basePacketsPerIrp, basePacketsPerMs);
+        // Windows duplex playback follows capture. The millisecond USB clock
+        // can't subdivide a 1 ms transfer, so waiting another tick costs a
+        // whole transfer of playback lead. Keep ASIO's own pacing unchanged.
+        const bool useCompletedInput = (streamStatus == c_ioSteady) && hasInputIsochronousInterface && hasOutputIsochronousInterface &&
+                                       (basePacketsPerIrp == basePacketsPerMs) && (m_audioIsochronousEngine->GetAsioBufferObject() == nullptr) &&
+                                       (inCompletedPacket * outputPacketsPerMs == outCompletedPacket * inputPacketsPerMs);
+        DeterminePacket(inCompletedPacket, usbBusTimeDiff, basePacketsPerIrp, basePacketsPerMs, useCompletedInput);
 
         ULONG            inBuffersCount = 0;
         ULONG            outBuffersCount = 0;
