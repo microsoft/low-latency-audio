@@ -24,6 +24,8 @@ Environment:
 #ifndef _TRANSFEROBJECT_H_
 #define _TRANSFEROBJECT_H_
 
+#include "IsoPacketCursor.h"
+
 class RtPacketObject;
 class AudioIsochronousEngine;
 
@@ -70,6 +72,7 @@ class TransferObject
     NTSTATUS
     AttachDataBuffer(
         _In_ PUCHAR dataBuffer,
+        _In_ ULONG  dataBufferSize,
         _In_ ULONG  numIsoPackets,
         _In_ ULONG  isoPacketSize,
         _In_ ULONG  maxXferSize
@@ -238,6 +241,7 @@ class TransferObject
     bool GetRecordedIsoPacket(
         _In_ ULONG      isoPacket,
         _In_ LONGLONG   generation,
+        _In_ LONGLONG   mixerWake,
         _Out_ PUCHAR &  buffer,
         _Out_ ULONG &   length,
         _Out_ ULONG &   processedBytes
@@ -312,7 +316,8 @@ class TransferObject
     WDFMEMORY                m_urbMemory{nullptr};
     WDFREQUEST               m_request{nullptr};
     LONG                     m_requestState{toLONG(RequestState::Idle)};
-    PMDL                     m_dataBufferMdl{nullptr};
+    IsoCaptureBuffers        m_captureBuffers;
+    PMDL                     m_dataBufferMdls[IsoCaptureBuffers::Count]{};
     PUCHAR                   m_dataBuffer{nullptr};
     ULONG                    m_numIsoPackets{0}; // Number of IsoPackets in the URB
     ULONG                    m_isoPacketSize{0}; // Interval per Offset of IsoPacket within the URB, for input

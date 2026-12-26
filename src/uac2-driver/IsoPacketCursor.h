@@ -3,6 +3,59 @@
 
 #pragma once
 
+// One IN transfer slot. The controller can start filling it again before
+// the next completion. Keep the last completion and the mixer's current
+// selection separate from the next USB write, even if the mixer stalls.
+// The transfer's spin lock protects publication and selection.
+class IsoCaptureBuffers
+{
+  public:
+    static constexpr ULONG Count = 3;
+
+    static ULONG Stride(ULONG capacity, ULONG pageSize, ULONGLONG transferBytes)
+    {
+        const ULONG stride = (capacity / Count) & ~(pageSize - 1);
+        return (transferBytes <= stride) ? stride : 0;
+    }
+
+    ULONG WriteIndex() const
+    {
+        return m_write;
+    }
+
+    void Publish()
+    {
+        m_latest = m_write;
+        m_write = (m_write + 1) % Count;
+        if (m_write == m_reader)
+        {
+            m_write = (m_write + 1) % Count;
+        }
+    }
+
+    bool SelectForMixer(LONGLONG wake)
+    {
+        if (m_latest == Count)
+        {
+            return false;
+        }
+        // The single mixer finishes all its copies before the next wake.
+        // Never replace a selection halfway through building a packet list.
+        if (m_readerWake != wake)
+        {
+            m_readerWake = wake;
+            m_reader = m_latest;
+        }
+        return m_reader == m_latest;
+    }
+
+  private:
+    ULONG    m_write{0};
+    ULONG    m_latest{Count};
+    ULONG    m_reader{Count};
+    LONGLONG m_readerWake{-1};
+};
+
 // Mixer-side position in one USB pipe. Packet lengths can change on every
 // trip around the ring. Never count a recycled slot toward an older packet.
 struct IsoPacketCursor

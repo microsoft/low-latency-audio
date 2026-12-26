@@ -1267,7 +1267,7 @@ bool StreamObject::GetPacketBuffer(
     buffer.Packet = (ULONG)(packet % packetsPerIrp);
     buffer.PacketId = (ULONG)packet;
     buffer.TransferObject = input ? m_inputTransferObject[buffer.Irp] : m_outputTransferObject[buffer.Irp];
-    if ((buffer.TransferObject == nullptr) || !buffer.TransferObject->GetRecordedIsoPacket(buffer.Packet, generation, buffer.Buffer, buffer.Length, buffer.TotalProcessedBytesSoFar))
+    if ((buffer.TransferObject == nullptr) || !buffer.TransferObject->GetRecordedIsoPacket(buffer.Packet, generation, m_threadWakeUpCount, buffer.Buffer, buffer.Length, buffer.TotalProcessedBytesSoFar))
     {
         // Refresh the completion counts on the next wake before consuming this slot.
         return false;

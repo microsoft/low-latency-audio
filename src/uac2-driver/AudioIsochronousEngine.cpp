@@ -1207,7 +1207,7 @@ NTSTATUS AudioIsochronousEngine::StartTransfer(
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "num packets = %u, Classic frames per irp = %u, frames per ms = %u", numIsoPackets, m_audioStreamPropertySet.ClassicFramesPerIrp, m_deviceContext->FramesPerMs);
 
-    // The data buffer MDL is built over maxXferSize bytes, so it must never exceed the memory allocated for this
+    // The transfer must never exceed the memory allocated for this
     // direction. If the pipe and packet sizes are inconsistent, fail the stream start instead of describing memory
     // past the end of the buffer.
     if (maxXferSize > m_contiguousMemory->GetSize(direction))
@@ -1236,7 +1236,7 @@ NTSTATUS AudioIsochronousEngine::StartTransfer(
     transferObject = TransferObject::Create(m_deviceContext, this, streamObject, index, direction);
     IF_TRUE_ACTION_JUMP(transferObject == nullptr, status = STATUS_INSUFFICIENT_RESOURCES, StartTransfer_Exit);
 
-    status = transferObject->AttachDataBuffer(dataBuffer, numIsoPackets, isoPacketSize, maxXferSize);
+    status = transferObject->AttachDataBuffer(dataBuffer, dataBufferSize, numIsoPackets, isoPacketSize, maxXferSize);
     if (!NT_SUCCESS(status))
     {
         transferObject->Release();

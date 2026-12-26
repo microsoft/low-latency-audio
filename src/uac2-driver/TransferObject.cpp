@@ -185,19 +185,22 @@ PAGED_CODE_SEG
 NTSTATUS
 TransferObject::AttachDataBuffer(
     PUCHAR dataBuffer,
+    ULONG  dataBufferSize,
     ULONG  numIsoPackets, // Number of packets in IsoPacket within the URB.
     ULONG  isoPacketSize, // Interval per offset of IsoPacket within the URB, for receive operations.
     ULONG  maxXferSize    // Size of the buffer used for transfer in the URB.
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
+    ULONG    count = 1;
+    ULONG    stride = 0;
 
     PAGED_CODE();
 
     //
     // This must be called immediately after the object is created.
     //
-    ASSERT((m_urbMemory == nullptr) && (m_dataBufferMdl == nullptr));
+    ASSERT((m_urbMemory == nullptr) && (m_dataBufferMdls[0] == nullptr));
     ASSERT((m_numIsoPackets == 0) && (m_isoPacketSize == 0) && (m_maxXferSize == 0));
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, m_index = %u, numIsoPackets = %u, isoPacketSize = %u, maxXferSize = %u", m_index, numIsoPackets, isoPacketSize, maxXferSize);
@@ -206,6 +209,29 @@ TransferObject::AttachDataBuffer(
     IF_TRUE_ACTION_JUMP(numIsoPackets > ARRAYSIZE(m_isoPacketBuffer), status = STATUS_INVALID_PARAMETER, AttachDataBuffer_Exit);
     IF_TRUE_ACTION_JUMP(isoPacketSize == 0, status = STATUS_INVALID_PARAMETER, AttachDataBuffer_Exit);
     IF_TRUE_ACTION_JUMP(maxXferSize == 0, status = STATUS_INVALID_PARAMETER, AttachDataBuffer_Exit);
+    IF_TRUE_ACTION_JUMP(dataBuffer == nullptr, status = STATUS_INVALID_PARAMETER, AttachDataBuffer_Exit);
+    IF_TRUE_ACTION_JUMP(maxXferSize > dataBufferSize, status = STATUS_INVALID_BUFFER_SIZE, AttachDataBuffer_Exit);
+
+    // Only IN needs multiple buffers. Partition the existing allocation and
+    // describe only the bytes that each capture request can actually use.
+    if (m_direction == IsoDirection::In)
+    {
+        const ULONGLONG transferBytes = (ULONGLONG)numIsoPackets * isoPacketSize;
+        count = IsoCaptureBuffers::Count;
+        stride = IsoCaptureBuffers::Stride(dataBufferSize, PAGE_SIZE, transferBytes);
+        if (!stride || (transferBytes > maxXferSize))
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Cannot fit %llu-byte input transfers in %u bytes, maximum transfer %u", transferBytes, dataBufferSize, maxXferSize);
+            return STATUS_INVALID_BUFFER_SIZE;
+        }
+        maxXferSize = (ULONG)transferBytes;
+    }
+    for (ULONG i = 0; i < count; ++i)
+    {
+        m_dataBufferMdls[i] = IoAllocateMdl(dataBuffer + i * stride, maxXferSize, FALSE, FALSE, nullptr);
+        RETURN_NTSTATUS_IF_TRUE(m_dataBufferMdls[i] == nullptr, STATUS_INSUFFICIENT_RESOURCES);
+        MmBuildMdlForNonPagedPool(m_dataBufferMdls[i]);
+    }
 
     m_dataBuffer = dataBuffer;
     m_numIsoPackets = numIsoPackets;
@@ -230,10 +256,13 @@ void TransferObject::Free()
         WdfSpinLockAcquire(m_spinLock);
     }
 
-    if (m_dataBufferMdl != nullptr)
+    for (auto & mdl : m_dataBufferMdls)
     {
-        IoFreeMdl(m_dataBufferMdl);
-        m_dataBufferMdl = nullptr;
+        if (mdl != nullptr)
+        {
+            IoFreeMdl(mdl);
+            mdl = nullptr;
+        }
     }
 
     if (m_urbMemory != nullptr)
@@ -349,23 +378,7 @@ TransferObject::SetUrbIsochronousParametersInput(
 
     {
         WdfSpinLockAcquire(m_spinLock);
-        if (m_dataBufferMdl == nullptr)
-        {
-            // Using an MDL allocated with maxXferSize set to 0 causes a DRIVER_IRQL_NOT_LESS_OR_EQUAL (d1) BSOD in USBXHCI.SYS.
-            m_dataBufferMdl = IoAllocateMdl(m_dataBuffer, (ULONG)m_maxXferSize, FALSE, FALSE, nullptr);
-            if (m_dataBufferMdl == nullptr)
-            {
-                WdfSpinLockRelease(m_spinLock);
-                status = STATUS_INSUFFICIENT_RESOURCES;
-                RETURN_NTSTATUS_IF_FAILED(status);
-            }
-            MmBuildMdlForNonPagedPool(m_dataBufferMdl);
-        }
-        WdfSpinLockRelease(m_spinLock);
-    }
-
-    {
-        WdfSpinLockAcquire(m_spinLock);
+        m_dataBuffer = static_cast<PUCHAR>(MmGetMdlVirtualAddress(m_dataBufferMdls[m_captureBuffers.WriteIndex()]));
         if (m_urbMemory == nullptr)
         {
             //
@@ -431,7 +444,7 @@ TransferObject::SetUrbIsochronousParametersInput(
     m_urb->UrbIsochronousTransfer.Hdr.Length = (USHORT)siz;
     m_urb->UrbIsochronousTransfer.Hdr.Function = URB_FUNCTION_ISOCH_TRANSFER;
     m_urb->UrbIsochronousTransfer.PipeHandle = WdfUsbTargetPipeWdmGetPipeHandle(pipe);
-    m_urb->UrbIsochronousTransfer.TransferBufferMDL = m_dataBufferMdl;
+    m_urb->UrbIsochronousTransfer.TransferBufferMDL = m_dataBufferMdls[m_captureBuffers.WriteIndex()];
     m_urb->UrbIsochronousTransfer.NumberOfPackets = m_numIsoPackets;
     m_urb->UrbIsochronousTransfer.UrbLink = nullptr;
 
@@ -533,23 +546,6 @@ TransferObject::SetUrbIsochronousParametersOutput(
 
     {
         WdfSpinLockAcquire(m_spinLock);
-        if (m_dataBufferMdl == nullptr)
-        {
-            // Using an MDL allocated with maxXferSize set to 0 causes a DRIVER_IRQL_NOT_LESS_OR_EQUAL (d1) BSOD in USBXHCI.SYS.
-            m_dataBufferMdl = IoAllocateMdl(m_dataBuffer, (ULONG)m_maxXferSize, FALSE, FALSE, nullptr);
-            if (m_dataBufferMdl == nullptr)
-            {
-                WdfSpinLockRelease(m_spinLock);
-                status = STATUS_INSUFFICIENT_RESOURCES;
-                RETURN_NTSTATUS_IF_FAILED(status);
-            }
-            MmBuildMdlForNonPagedPool(m_dataBufferMdl);
-        }
-        WdfSpinLockRelease(m_spinLock);
-    }
-
-    {
-        WdfSpinLockAcquire(m_spinLock);
         if (m_urbMemory == nullptr)
         {
             //
@@ -615,7 +611,7 @@ TransferObject::SetUrbIsochronousParametersOutput(
     m_urb->UrbIsochronousTransfer.Hdr.Length = (USHORT)siz;
     m_urb->UrbIsochronousTransfer.Hdr.Function = URB_FUNCTION_ISOCH_TRANSFER;
     m_urb->UrbIsochronousTransfer.PipeHandle = WdfUsbTargetPipeWdmGetPipeHandle(pipe);
-    m_urb->UrbIsochronousTransfer.TransferBufferMDL = m_dataBufferMdl;
+    m_urb->UrbIsochronousTransfer.TransferBufferMDL = m_dataBufferMdls[0];
     m_urb->UrbIsochronousTransfer.NumberOfPackets = m_numIsoPackets;
     m_urb->UrbIsochronousTransfer.UrbLink = nullptr;
 
@@ -727,24 +723,6 @@ TransferObject::SetUrbIsochronousParametersFeedback(
 
     {
         WdfSpinLockAcquire(m_spinLock);
-        if (m_dataBufferMdl == nullptr)
-        {
-            // Using an MDL allocated with maxXferSize set to 0 causes a DRIVER_IRQL_NOT_LESS_OR_EQUAL (d1) BSOD in USBXHCI.SYS.
-            m_dataBufferMdl = IoAllocateMdl(m_dataBuffer, (ULONG)m_maxXferSize, FALSE, FALSE, nullptr);
-            if (m_dataBufferMdl == nullptr)
-            {
-                WdfSpinLockRelease(m_spinLock);
-                status = STATUS_INSUFFICIENT_RESOURCES;
-                RETURN_NTSTATUS_IF_FAILED(status);
-            }
-
-            MmBuildMdlForNonPagedPool(m_dataBufferMdl);
-        }
-        WdfSpinLockRelease(m_spinLock);
-    }
-
-    {
-        WdfSpinLockAcquire(m_spinLock);
         if (m_urbMemory == nullptr)
         {
             //
@@ -810,7 +788,7 @@ TransferObject::SetUrbIsochronousParametersFeedback(
     m_urb->UrbIsochronousTransfer.Hdr.Length = (USHORT)siz;
     m_urb->UrbIsochronousTransfer.Hdr.Function = URB_FUNCTION_ISOCH_TRANSFER;
     m_urb->UrbIsochronousTransfer.PipeHandle = WdfUsbTargetPipeWdmGetPipeHandle(pipe);
-    m_urb->UrbIsochronousTransfer.TransferBufferMDL = m_dataBufferMdl;
+    m_urb->UrbIsochronousTransfer.TransferBufferMDL = m_dataBufferMdls[0];
     // TEMPORARY WORKAROUND: There is no description in isorwrc : m_Urb->UrbIsochronousTransfer.TransferBuffer       = nullptr;
     m_urb->UrbIsochronousTransfer.NumberOfPackets = m_numIsoPackets;
     m_urb->UrbIsochronousTransfer.UrbLink = nullptr;
@@ -1314,6 +1292,7 @@ void TransferObject::RecordIsoPacketLength()
         m_isoPacketLength[i] = length;
         totalProcessedBytes += length;
     }
+    m_captureBuffers.Publish();
     ++m_packetGeneration;
     WdfSpinLockRelease(m_spinLock);
 }
@@ -1569,6 +1548,7 @@ NONPAGED_CODE_SEG
 bool TransferObject::GetRecordedIsoPacket(
     ULONG     isoPacket,
     LONGLONG  generation,
+    LONGLONG  mixerWake,
     PUCHAR &  buffer,
     ULONG &   length,
     ULONG &   processedBytes
@@ -1583,7 +1563,8 @@ bool TransferObject::GetRecordedIsoPacket(
     // A completion can recycle this slot after the mixer reads the completed
     // packet counts. Read the pointer, length and timestamp offset together.
     WdfSpinLockAcquire(m_spinLock);
-    const bool ready = (m_packetGeneration != 0) && (!generation || (generation == m_packetGeneration));
+    const bool ready = (m_packetGeneration != 0) && (!generation || (generation == m_packetGeneration)) &&
+                       ((m_direction != IsoDirection::In) || m_captureBuffers.SelectForMixer(mixerWake));
     if (ready)
     {
         buffer = m_isoPacketBuffer[isoPacket];

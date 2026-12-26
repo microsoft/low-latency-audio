@@ -86,6 +86,49 @@ void EarlyAndInlineCompletions(ULONG depth)
     CHECK(queue.Queue(0, {&slots[0], 3, 3}));
 }
 
+void CaptureDuringResubmission()
+{
+    // Four full-speed packets, or eight high-speed packets in a slot
+    // shared by three requests. Every MDL must stay inside its own part.
+    const ULONG capacities[] = {32 * 1024, (32 * 8 * 3072 / 3) & ~4095UL};
+    const ULONG transfers[] = {4 * 1023, 8 * 3072};
+    for (ULONG i = 0; i < ARRAYSIZE(capacities); ++i)
+    {
+        const ULONG stride = IsoCaptureBuffers::Stride(capacities[i], 4096, transfers[i]);
+        CHECK(stride >= transfers[i] && stride % 4096 == 0);
+        CHECK((IsoCaptureBuffers::Count - 1) * stride + transfers[i] <= capacities[i]);
+    }
+    CHECK(!IsoCaptureBuffers::Stride(3 * 4096 - 1, 4096, 4096));
+    CHECK(!IsoCaptureBuffers::Stride(3 * 4096, 4096, 0x100000001ULL));
+
+    IsoCaptureBuffers buffers;
+    ULONG             samples[IsoCaptureBuffers::Count]{};
+    CHECK(!buffers.SelectForMixer(1));
+
+    ULONG last = buffers.WriteIndex();
+    samples[last] = 1;
+    buffers.Publish();
+    for (LONGLONG wake = 1; wake <= 12; ++wake)
+    {
+        // The next transfer may start writing before the mixer selects the
+        // previous completion. A stalled reader must also survive later laps.
+        const ULONG selected = last;
+        const ULONG value = samples[selected];
+        samples[buffers.WriteIndex()] = value + 1;
+        CHECK(buffers.SelectForMixer(wake) && samples[selected] == value);
+        CHECK(buffers.SelectForMixer(wake));
+        for (ULONG i = 1; i <= 8; ++i)
+        {
+            last = buffers.WriteIndex();
+            samples[last] = value + i;
+            buffers.Publish();
+            CHECK(!buffers.SelectForMixer(wake));
+            CHECK(buffers.WriteIndex() != last && buffers.WriteIndex() != selected);
+            CHECK(samples[selected] == value);
+        }
+    }
+}
+
 void PartialPacketAtDeadline()
 {
     IsoPacketCursor cursor{};
@@ -187,6 +230,7 @@ int main()
     {
         EarlyAndInlineCompletions(depth);
     }
+    CaptureDuringResubmission();
     PartialPacketAtDeadline();
     OutputInFlight();
     RecycledPacketLengths();
