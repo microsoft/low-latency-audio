@@ -129,6 +129,19 @@ void CaptureDuringResubmission()
     }
 }
 
+void WindowsStartupLead()
+{
+    // Windows starts with only 24 free microframes. When the first
+    // eight IN packets arrive, four more OUT packets aren't enough.
+    const LONGLONG primed = IsoPacketCursor::WindowsOutputTarget(0, 8, 4, 12);
+    const LONGLONG next = IsoPacketCursor::WindowsOutputTarget(8, 8, 4, 12);
+    CHECK(primed == 24);
+    CHECK(next - 24 == 8); // One transfer left at the next OUT completion.
+    CHECK(IsoPacketCursor::WindowsOutputTarget(0, 8, 8, 12) == 28);
+    CHECK(IsoPacketCursor::WindowsOutputTarget(0, 8, 2, 12) == 8);
+    CHECK(IsoPacketCursor::WindowsOutputTarget(6, 3, 4, 2) == 14);
+}
+
 void PartialPacketAtDeadline()
 {
     IsoPacketCursor cursor{};
@@ -231,6 +244,7 @@ int main()
         EarlyAndInlineCompletions(depth);
     }
     CaptureDuringResubmission();
+    WindowsStartupLead();
     PartialPacketAtDeadline();
     OutputInFlight();
     RecycledPacketLengths();

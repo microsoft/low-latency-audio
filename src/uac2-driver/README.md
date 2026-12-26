@@ -18,4 +18,6 @@ The USB controller can read an output packet before it reports the whole transfe
 
 ## Checking ASIO startup during Windows playback
 
+Set the ASIO buffer size to 32 frames, then close the ASIO host. On a duplex interface, play continuous noise in Windows shared mode and record the loopback. Check for short repeats of the previous USB buffer before starting ASIO. Windows playback needs enough output queued even if capture starts before the driver finishes filling the first buffers.
+
 Play a continuous signal in shared mode and record it through a physical loopback. Open and close ASIO at the same sample rate without changing the buffer setting. If the device confirms the sample rate and already uses the ASIO format and bit depth in each direction, the recording should continue without a gap or a change in delay. The `TRACE_MULTICLIENT` log should show that the USB stream kept running. A different sample format or bit depth still requires the driver to stop the stream before changing the USB interfaces.

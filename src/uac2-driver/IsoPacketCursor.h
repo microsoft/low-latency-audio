@@ -70,6 +70,15 @@ struct IsoPacketCursor
         return processed - (Offset ? 1 : 0);
     }
 
+    static LONGLONG WindowsOutputTarget(LONGLONG inputFrame, ULONG framesPerIrp, ULONG depth, ULONG offsetFrames)
+    {
+        // Capture may advance while the initial fill waits for room. Keep
+        // the lead relative to capture and leave one transfer for USB.
+        const ULONG requested = 2 * framesPerIrp + offsetFrames;
+        const ULONG limit = (depth - 1) * framesPerIrp;
+        return inputFrame + (requested < limit ? requested : limit);
+    }
+
     ULONG Take(ULONG availableBytes, LONGLONG creditBytes)
     {
         if (creditBytes <= 0)

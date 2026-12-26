@@ -2050,21 +2050,30 @@ void StreamObject::MixingEngineThreadMain(
             }
             ReportPacketLoopReason("IN loop", inLoopExitReason);
 
+            LONGLONG startupTarget = 0;
+            if (!safetyOffsetApplied && hasOutputIsochronousInterface)
+            {
+                const auto & latency = m_audioIsochronousEngine->GetUsbLatency();
+                const ULONG  offsets = latency.InputOffsetFrame + latency.OutputOffsetFrame;
+                const bool   hasAsioBuffers = m_audioIsochronousEngine->GetAsioBufferObject() != nullptr;
+                if (hasInputIsochronousInterface && !hasAsioBuffers)
+                {
+                    const LONGLONG inputFrame = m_inputProcessedPacket << (inputInterval - 1);
+                    const ULONG    framesPerIrp = outputPacketsPerIrp << (outputInterval - 1);
+                    startupTarget = IsoPacketCursor::WindowsOutputTarget(inputFrame, framesPerIrp, numIrp, offsets);
+                }
+                else
+                {
+                    startupTarget = offsets + (hasAsioBuffers ? 1 : 2) * outputPacketsPerIrp;
+                }
+            }
+
             while (!outputCursor.MissingBytes && (outBuffersCount < (c_maxIrpNumber - 1) * outputPacketsPerIrp))
             {
                 if (!safetyOffsetApplied)
                 {
-                    ULONGLONG outAdjustedBuffersCount = (outBuffersTotalCount << (outputInterval - 1));
-
-                    ULONG safetyOffsetFrame = m_audioIsochronousEngine->GetAsioBufferObject() != nullptr ? (m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame) : (outputPacketsPerIrp + m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame);
-                    // The buffer has not yet been processed by this thread.
-                    ULONG dpcOffset = outputPacketsPerIrp;
-
-                    // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - outAdjustedBuffersCount %llu, dpcOffset %lu, InputOffsetFrame %lu, safetyOffsetFrame %lu, %!bool!", outAdjustedBuffersCount, dpcOffset, m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame, safetyOffsetFrame, (outAdjustedBuffersCount >= (dpcOffset + m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame + safetyOffsetFrame)));
-
-                    if (outAdjustedBuffersCount >= (dpcOffset + m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame + safetyOffsetFrame))
+                    if ((m_outputProcessedPacket << (outputInterval - 1)) >= startupTarget)
                     {
-                        // Exit the loop after processing a safety offset
                         outLoopExitReason = PacketLoopReason::ExitLoopAfterSafetyOffset;
                         safetyOffsetApplied = true;
                         break;
