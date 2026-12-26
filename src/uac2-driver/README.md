@@ -20,6 +20,8 @@ The driver reports an ASIO overload when audio packets fail, need replacement, o
 
 The USB controller can read an output packet before it reports the whole transfer complete. If the mixer starts writing after that packet's full time slot has passed, the driver reports an estimated underrun. It uses the last output completion and the endpoint's packet interval, and never estimates beyond one transfer. Only confirmed losses change the byte counts. A long completion interval or low output lead alone is a timing warning, not an overload.
 
+When the mixer sees a new output completion, it measures how much audio was already queued before it refills the ring. A partly written packet doesn't count. The statistics count each observation below the minimum and show the last shortfall in USB frames. To avoid repeating the same warning thousands of times a second, the `Low output lead` trace shows only new lows for that stream.
+
 ## Checking ASIO startup during Windows playback
 
 Set the ASIO buffer size to 32 frames, then close the ASIO host. On a duplex interface, play continuous noise in Windows shared mode and record the loopback. Check for short repeats of the previous USB buffer before starting ASIO. Windows playback needs enough output queued even if capture starts before the driver finishes filling the first buffers.

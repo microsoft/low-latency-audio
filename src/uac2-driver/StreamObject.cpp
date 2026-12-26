@@ -1618,24 +1618,29 @@ ULONG StreamObject::CompletionWarningThresholdUs()
 
 _Use_decl_annotations_
 PAGED_CODE_SEG
-void StreamObject::CheckOutputLead(ULONG inputInterval, ULONG outputInterval)
+void StreamObject::CheckOutputLead(LONGLONG completed, LONGLONG next, ULONG outputInterval)
 {
     PAGED_CODE();
 
-    if (c_maxIrpNumber <= 2)
+    if ((c_maxIrpNumber <= 2) || (completed == m_lastLeadCheckPacket))
     {
         return;
     }
+    m_lastLeadCheckPacket = completed;
 
-    // Compare USB time, not packet counts: the two endpoints can have different intervals.
-    const auto &   latency = m_audioIsochronousEngine->GetUsbLatency();
+    // Measure fully written OUT packets before the mixer refills the ring.
+    // One transfer just completed and the overlap guard reserves another.
     const ULONG    framesPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * m_deviceContext->FramesPerMs;
-    const ULONG    minimum = min(latency.OutputOffsetFrame, (c_maxIrpNumber - 2) * framesPerIrp - 1);
-    const LONGLONG lead = (m_outputProcessedPacket << (outputInterval - 1)) - (m_inputProcessedPacket << (inputInterval - 1)) - latency.InputOffsetFrame - framesPerIrp;
+    const ULONG    minimum = min(m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame, (c_maxIrpNumber - 2) * framesPerIrp);
+    const LONGLONG lead = (next > completed) ? (next - completed) << (outputInterval - 1) : 0;
     if (lead < minimum)
     {
-        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Low output lead %lld, minimum %u USB frames (%u per ms)", lead, minimum, m_deviceContext->FramesPerMs);
-        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::LowOutputLead, (ULONG)min(minimum - lead, MAXULONG));
+        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::LowOutputLead, minimum - (ULONG)lead);
+        if (lead < m_lowestOutputLead)
+        {
+            m_lowestOutputLead = (ULONG)lead;
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Low output lead %lld, minimum %u USB frames (%u per ms), OUT completed %lld, next %lld", lead, minimum, m_deviceContext->FramesPerMs, completed, next);
+        }
     }
 }
 
@@ -1870,6 +1875,10 @@ void StreamObject::MixingEngineThreadMain(
         m_audioIsochronousEngine->AcquireAsioWaitLock();
         CompletionSnapshot snapshot{};
         GetCompletedPacket(inCompletedPacket, outCompletedPacket, &snapshot);
+        if ((streamStatus == c_ioSteady) && safetyOffsetApplied && hasInputIsochronousInterface && hasOutputIsochronousInterface)
+        {
+            CheckOutputLead(outCompletedPacket, outputCursor.NextPacket(m_outputProcessedPacket), outputInterval);
+        }
         const ULONGLONG lastCompletionUs = hasInputIsochronousInterface ? snapshot.InputTimeUs : snapshot.OutputTimeUs;
         if ((streamStatus == c_ioSteady) && lastCompletionUs && (lastCompletionUs != lastWarnedCompletionUs) &&
             (currentTimePCUs > lastCompletionUs) && (currentTimePCUs - lastCompletionUs > CompletionWarningThresholdUs()))
@@ -2205,11 +2214,6 @@ void StreamObject::MixingEngineThreadMain(
             lastInProcessedPCUs = currentTimePCUs;
         }
 
-        if ((streamStatus == c_ioSteady) && safetyOffsetApplied && hasInputIsochronousInterface && hasOutputIsochronousInterface)
-        {
-            CheckOutputLead(inputInterval, outputInterval);
-        }
-
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - In buffers count %u, ioStable 0x%x, inLoopExitReason %u", inBuffersCount, static_cast<ULONG>(streamStatus), static_cast<ULONG>(inLoopExitReason));
         if ((streamStatus == c_ioSteady) && hasInputIsochronousInterface)
         {
@@ -2407,7 +2411,10 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
         LONGLONG inCompletedPacket = 0LL;  // IN Number of packets that have been transferred isochronous
         LONGLONG outCompletedPacket = 0LL; // OUT Number of packets that have been transferred isochronous
         GetCompletedPacket(inCompletedPacket, outCompletedPacket);
-        // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - in completed packet, out completed packet %llu, %lld", inCompletedPacket, outCompletedPacket);
+        if ((streamStatus == c_ioSteady) && safetyOffsetApplied && hasInputIsochronousInterface && hasOutputIsochronousInterface)
+        {
+            CheckOutputLead(outCompletedPacket, m_outputProcessedPacket, outputInterval);
+        }
 
         // Analyze and decide which packets to use.
         // The determined packet will be recorded in StreamObject::m_inputEstimatedPacket.
@@ -2552,11 +2559,6 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
         else
         {
             lastInProcessedPCUs = currentTimePCUs;
-        }
-
-        if ((streamStatus == c_ioSteady) && safetyOffsetApplied && hasInputIsochronousInterface && hasOutputIsochronousInterface)
-        {
-            CheckOutputLead(inputInterval, outputInterval);
         }
 
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - In buffers count %u, ioStable 0x%x, inLoopExitReason %u", inBuffersCount, static_cast<ULONG>(streamStatus), static_cast<ULONG>(inLoopExitReason));

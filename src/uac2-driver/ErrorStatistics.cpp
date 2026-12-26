@@ -133,7 +133,7 @@ const char * ErrorStatistics::GetStatusString(int index) const
         string = "time to observe ASIO output ready (us)";
         break;
     case ErrorStatus::LowOutputLead:
-        string = "output lead below minimum (USB frames)";
+        string = "low output lead observations (last deficit in USB frames)";
         break;
     case ErrorStatus::NotificationInterval:
         string = "long ASIO notification interval (us)";

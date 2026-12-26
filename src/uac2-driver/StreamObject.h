@@ -535,7 +535,7 @@ class StreamObject
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
-    void CheckOutputLead(_In_ ULONG inputInterval, _In_ ULONG outputInterval);
+    void CheckOutputLead(_In_ LONGLONG completed, _In_ LONGLONG next, _In_ ULONG outputInterval);
 
     static __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
@@ -668,8 +668,9 @@ class StreamObject
     LONGLONG m_inputProcessedPacket{0LL};
 
     LONGLONG m_outputCompletedPacket{0LL};
-    LONGLONG m_outputSyncPacket{0LL};
     LONGLONG m_outputProcessedPacket{0LL};
+    LONGLONG m_lastLeadCheckPacket{0LL};
+    ULONG    m_lowestOutputLead{MAXULONG};
 
     CompletionSnapshot m_completionSnapshot{};
     UCHAR              m_gapPacket[UAC_DEFAULT_MAX_PACKET_SIZE]{};
