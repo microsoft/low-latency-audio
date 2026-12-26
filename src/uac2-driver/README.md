@@ -12,7 +12,9 @@ The test checks that a late transfer doesn't change the order of the next USB re
 
 Each input request uses separate parts of its existing allocation for the next USB write, the latest completion, and the samples the mixer is still copying. To check this on a device, record continuous analog noise with KS and ASIO together. Delay an ASIO callback longer than the queued USB time. After aligning the two recordings, check that both clients got the same samples and that no stretch of non-silent input repeats exactly one trip around the ring later.
 
-Check the `Capture packet` trace at the verbose level. Windows gets the start time of the last completed packet from `GetCapturePacket` and its end time from `AcxRtStreamNotifyPacketComplete`. A capture boundary inside a USB transfer should fall between the previous and current USB completion times, never in the future. Include a stereo stream whose packet ends partway through a USB packet.
+Trace `FLAG_STREAM` (0x20) at the verbose level. Windows gets the start time of the last completed capture packet from `GetCapturePacket` and its end time from `AcxRtStreamNotifyPacketComplete`. A `Capture packet` boundary inside a USB transfer should fall between the previous and current USB completion times, never in the future. Include a stereo stream whose packet ends partway through a USB packet.
+
+For playback, Windows can reuse the packet when the mixer has read its last channel. Check that each `Render packet` position advances by one whole WaveRT packet. Its end time should be close to, and no later than, the trace event's performance counter value. Repeat with different USB queue depths. This is the time the driver finished reading the Windows buffer, not the time the sound left the speakers.
 
 The driver reports an ASIO overload when audio packets fail, need replacement, or pass their deadline in the ring. Hosts must opt in with `future(kAsioCanReportOverload, nullptr)` to receive `kAsioOverload`.
 

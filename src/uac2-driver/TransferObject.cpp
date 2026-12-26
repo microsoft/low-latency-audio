@@ -1606,46 +1606,6 @@ TransferObject::GetQPCPosition()
 
 _Use_decl_annotations_
 PAGED_CODE_SEG
-ULONGLONG
-TransferObject::GetPeriodQPCPosition()
-{
-    PAGED_CODE();
-    return m_periodQPCPosition;
-}
-
-_Use_decl_annotations_
-NONPAGED_CODE_SEG
-ULONGLONG
-TransferObject::CalculateEstimatedQPCPosition(
-    ULONG bytesCopiedUpToBoundary
-)
-{
-    WdfSpinLockAcquire(m_spinLock);
-    ULONG     transferredBytesInThisIrp = m_transferredBytesInThisIrp;
-    ULONGLONG qpcPosition = m_qpcPosition;
-    ULONGLONG periodQPCPosition = m_periodQPCPosition;
-    ULONGLONG estimatedQPCPosition = qpcPosition;
-
-    if (transferredBytesInThisIrp != 0)
-    {
-        estimatedQPCPosition += ((periodQPCPosition * bytesCopiedUpToBoundary) / transferredBytesInThisIrp);
-    }
-    WdfSpinLockRelease(m_spinLock);
-
-    if (transferredBytesInThisIrp == 0)
-    {
-        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Skipping QPC position estimation: transferred byte count is zero");
-    }
-    else
-    {
-        TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " %llu + (%llu * %u) / %u = %llu", qpcPosition, periodQPCPosition, bytesCopiedUpToBoundary, transferredBytesInThisIrp, estimatedQPCPosition);
-    }
-
-    return estimatedQPCPosition;
-}
-
-_Use_decl_annotations_
-PAGED_CODE_SEG
 void TransferObject::SetLockDelayCount(
     _In_ ULONG lockDelayCount
 )

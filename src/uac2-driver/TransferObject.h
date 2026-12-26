@@ -266,16 +266,6 @@ class TransferObject
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
-    ULONGLONG GetPeriodQPCPosition();
-
-    __drv_maxIRQL(DISPATCH_LEVEL)
-    NONPAGED_CODE_SEG
-    ULONGLONG CalculateEstimatedQPCPosition(
-        _In_ ULONG bytesCopiedUpToBoundary
-    );
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
     void SetLockDelayCount(
         _In_ ULONG lockDelayCount
     );

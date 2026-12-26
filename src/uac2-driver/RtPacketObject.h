@@ -114,7 +114,6 @@ class RtPacketObject
         _In_ ULONG                           deviceIndex,
         _Inout_updates_bytes_(length) PUCHAR buffer,
         _In_ ULONG                           length,
-        _In_ ULONG                           totalProcessedBytesSoFar,
         _In_ TransferObject *                transferObject,
         _In_ ULONG                           usbBytesPerSample,
         _In_ ULONG                           usbValidBitsPerSample,
