@@ -163,20 +163,20 @@ void WindowsStartupLead()
     CHECK(IsoPacketCursor::WindowsOutputTarget(6, 3, 4, 2) == 14);
 }
 
-void WindowsDuplexCatchUp()
+void DuplexCatchUp()
 {
     // Use all of a newly completed 1 ms transfer. After four completions
     // at once, both directions can catch up in two wakes without losing lead.
-    LONGLONG input = IsoPacketCursor::WindowsInputTarget(16, 8, 8, 4);
+    LONGLONG input = IsoPacketCursor::DuplexInputTarget(16, 8, 8, 4);
     CHECK(input == 16);
     LONGLONG output = input + 24;
-    input = IsoPacketCursor::WindowsInputTarget(48, input, 8, 4);
+    input = IsoPacketCursor::DuplexInputTarget(48, input, 8, 4);
     output += 24;
     CHECK(input == 40 && output - input == 24);
-    input = IsoPacketCursor::WindowsInputTarget(48, input, 8, 4);
+    input = IsoPacketCursor::DuplexInputTarget(48, input, 8, 4);
     output += 8;
     CHECK(input == 48 && output - input == 24);
-    CHECK(IsoPacketCursor::WindowsInputTarget(48, 40 + 2, 4, 2) == 46);
+    CHECK(IsoPacketCursor::DuplexInputTarget(48, 40 + 2, 4, 2) == 46);
 }
 
 void PartialPacketAtDeadline()
@@ -283,7 +283,7 @@ int main()
     CaptureDuringResubmission();
     CaptureTimestamps();
     WindowsStartupLead();
-    WindowsDuplexCatchUp();
+    DuplexCatchUp();
     PartialPacketAtDeadline();
     OutputInFlight();
     RecycledPacketLengths();

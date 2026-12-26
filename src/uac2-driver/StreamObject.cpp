@@ -1148,7 +1148,7 @@ void StreamObject::DeterminePacket(
     {
         const LONGLONG position = m_inputProcessedPacket + m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame;
         m_inputSyncPacket = inCompletedPacket;
-        m_inputEstimatedPacket = IsoPacketCursor::WindowsInputTarget(inCompletedPacket, position, packetsPerIrp, c_maxIrpNumber);
+        m_inputEstimatedPacket = IsoPacketCursor::DuplexInputTarget(inCompletedPacket, position, packetsPerIrp, c_maxIrpNumber);
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " -  In sync packet %llu, estimated packet %llu, completed packet %llu", m_inputSyncPacket, m_inputEstimatedPacket, inCompletedPacket);
     }
     else if (m_inputSyncPacket == inCompletedPacket)
@@ -1929,11 +1929,13 @@ void StreamObject::MixingEngineThreadMain(
             }
         }
 
-        // Windows duplex playback follows capture. The millisecond USB clock
-        // can't subdivide a 1 ms transfer, so waiting another tick costs a
-        // whole transfer of playback lead. Keep ASIO's own pacing unchanged.
+        const bool asioInputPrimed = handleAsioBuffer && !initializing && hasInputIsochronousInterface && (safetyOffsetApplied || !hasOutputIsochronousInterface);
+
+        // The USB clock can't subdivide a 1 ms transfer. Holding completed
+        // input for another tick delays duplex playback, especially after
+        // short IN packets at a rate change. Keep ASIO's initial fill intact.
         const bool useCompletedInput = (streamStatus == c_ioSteady) && hasInputIsochronousInterface && hasOutputIsochronousInterface &&
-                                       (basePacketsPerIrp == basePacketsPerMs) && (m_audioIsochronousEngine->GetAsioBufferObject() == nullptr) &&
+                                       (basePacketsPerIrp == basePacketsPerMs) && (asioInputPrimed || (m_audioIsochronousEngine->GetAsioBufferObject() == nullptr)) &&
                                        (inCompletedPacket * outputPacketsPerMs == outCompletedPacket * inputPacketsPerMs);
         DeterminePacket(inCompletedPacket, usbBusTimeDiff, basePacketsPerIrp, basePacketsPerMs, useCompletedInput);
 
@@ -1942,8 +1944,7 @@ void StreamObject::MixingEngineThreadMain(
         PacketLoopReason inLoopExitReason = PacketLoopReason::ContinueLoop;
         PacketLoopReason outLoopExitReason = PacketLoopReason::ContinueLoop;
 
-        const bool trackDeadlines = handleAsioBuffer && !initializing && hasInputIsochronousInterface && (safetyOffsetApplied || !hasOutputIsochronousInterface);
-        if (!trackDeadlines)
+        if (!asioInputPrimed)
         {
             inputCursor.MissingBytes = 0;
             outputCursor.MissingBytes = 0;
@@ -2024,7 +2025,7 @@ void StreamObject::MixingEngineThreadMain(
                     creditBytes = min(asioRemainSamples, MAXULONG) * (LONGLONG)m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock;
                 }
                 auto & buffer = m_inputBuffers[inBuffersCount];
-                if (!GetPacketBuffer(true, buffer, inputPacketsPerIrp, inputCursor.Offset, trackDeadlines))
+                if (!GetPacketBuffer(true, buffer, inputPacketsPerIrp, inputCursor.Offset, asioInputPrimed))
                 {
                     inLoopExitReason = PacketLoopReason::ExitLoopPacketUnavailable;
                     break;
@@ -2148,13 +2149,13 @@ void StreamObject::MixingEngineThreadMain(
                     creditBytes = min(asioRemainSamples, MAXULONG) * (LONGLONG)m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;
                 }
                 auto & buffer = m_outputBuffers[outBuffersCount];
-                if (!GetPacketBuffer(false, buffer, outputPacketsPerIrp, outputCursor.Offset, trackDeadlines))
+                if (!GetPacketBuffer(false, buffer, outputPacketsPerIrp, outputCursor.Offset, asioInputPrimed))
                 {
                     outLoopExitReason = PacketLoopReason::ExitLoopPacketUnavailable;
                     break;
                 }
                 // Test the first actual write, not a wake while waiting for host credit.
-                if (trackDeadlines && (ringLoss == RingLoss::None) && !outBuffersCount && buffer.Length &&
+                if (asioInputPrimed && (ringLoss == RingLoss::None) && !outBuffersCount && buffer.Length &&
                     outputCursor.PastOutputDeadline(m_outputProcessedPacket, outCompletedPacket, outputPacketsPerIrp, outputPacketUs, snapshot.OutputTimeUs, currentTimePCUs))
                 {
                     TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Estimated ASIO output underrun at sample %lld: next packet %lld, completed %lld, elapsed %llu us", m_outputAsioBufferedPosition, outputCursor.NextPacket(m_outputProcessedPacket), outCompletedPacket, currentTimePCUs - snapshot.OutputTimeUs);
