@@ -130,7 +130,7 @@ TransferObject::~TransferObject()
 {
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    ASSERT(InterlockedCompareExchange(&m_requestState, 0, 0) != toLONG(RequestState::InFlight));
+    ASSERT(InterlockedCompareExchange(&m_requestState, 0, 0) == toLONG(RequestState::Idle));
 
     Free();
 
@@ -446,9 +446,6 @@ TransferObject::SetUrbIsochronousParametersInput(
             // does not update is not mistaken for a full packet of captured data.
             m_urb->UrbIsochronousTransfer.IsoPacket[i].Length = 0;
             m_urb->UrbIsochronousTransfer.IsoPacket[i].Status = 0;
-            m_isoPacketBuffer[i] = &(m_dataBuffer[m_urb->UrbIsochronousTransfer.IsoPacket[i].Offset]);
-            // Do not initialize m_isoPacketLength as it will be referenced in MixingEngineThread.
-            // m_isoPacketLength[i]                              = 0;
         }
     }
 
@@ -468,6 +465,7 @@ TransferObject::SetUrbIsochronousParametersOutput(
     ULONG                          startFrame,
     WDFUSBPIPE                     pipe,
     bool                           asap,
+    bool                           clearOutput,
     EVT_WDF_OBJECT_CONTEXT_CLEANUP requestContextCleanup
 )
 {
@@ -626,8 +624,14 @@ TransferObject::SetUrbIsochronousParametersOutput(
         m_urb->UrbIsochronousTransfer.TransferFlags = USBD_TRANSFER_DIRECTION_OUT | (asap ? USBD_START_ISO_TRANSFER_ASAP : 0);
         m_urb->UrbIsochronousTransfer.TransferBufferLength = m_streamObject->CalculateTransferSizeAndSetURB(m_index, m_urb, startFrame, m_numIsoPackets, m_maxXferSize, GetLockDelayCount(), &m_asyncPacketsCount, &m_syncPacketsCount);
 
+        // While the duplex mixer waits for ASIO credit, don't play the previous lap again.
+        if (clearOutput)
+        {
+            RtlZeroMemory(m_dataBuffer, m_urb->UrbIsochronousTransfer.TransferBufferLength);
+        }
         DecrementLockDelayCount();
 
+        WdfSpinLockAcquire(m_spinLock);
         for (ULONG i = 0; i < m_urb->UrbIsochronousTransfer.NumberOfPackets; ++i)
         {
             m_urb->UrbIsochronousTransfer.IsoPacket[i].Status = 0;
@@ -636,6 +640,8 @@ TransferObject::SetUrbIsochronousParametersOutput(
             m_totalProcessedBytesSoFar[i] = totalProcessedBytes;
             totalProcessedBytes += m_urb->UrbIsochronousTransfer.IsoPacket[i].Length;
         }
+        ++m_packetGeneration;
+        WdfSpinLockRelease(m_spinLock);
     }
 
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - UrbIsochronousTransfer.Hdr.Length           = %u", m_urb->UrbIsochronousTransfer.Hdr.Length);
@@ -841,6 +847,7 @@ TransferObject::FreeRequest()
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, m_index = %u", m_index);
 
     WdfSpinLockAcquire(m_spinLock);
+    InterlockedExchange(&m_requestState, toLONG(RequestState::Idle));
     if (m_request != nullptr)
     {
         // Don't call WdfRequestComplete() on a Request created with WdfRequestCreate(); instead, call WdfObjectDelete().
@@ -973,10 +980,10 @@ TransferObject::SendIsochronousRequest(
     //
     m_streamObject->IncrementPendingRequests();
 
-    InterlockedExchange(&m_requestState, toLONG(RequestState::InFlight));
+    InterlockedExchange(&m_requestState, toLONG(RequestState::Sending));
     if (WdfRequestSend(m_request, WdfUsbTargetPipeGetIoTarget(pipe), WDF_NO_SEND_OPTIONS) == FALSE)
     {
-        InterlockedCompareExchange(&m_requestState, toLONG(RequestState::Idle), toLONG(RequestState::InFlight));
+        InterlockedExchange(&m_requestState, toLONG(RequestState::Idle));
         status = WdfRequestGetStatus(m_request);
 
         WdfSpinLockAcquire(requestContext->IsochronousRequestSpinLock);
@@ -1014,11 +1021,16 @@ TransferObject::SendIsochronousRequest(
         //
         m_streamObject->DecrementPendingRequests();
 
-        if (!NT_SUCCESS(status))
-        {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfRequestSend failed");
-            return status;
-        }
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfRequestSend failed %!STATUS!", status);
+        return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+    }
+
+    // An inline completion already returned the slot to Idle. If stop raced the
+    // send, CancelRequestAll may have visited this slot before it was in flight.
+    if ((InterlockedCompareExchange(&m_requestState, toLONG(RequestState::InFlight), toLONG(RequestState::Sending)) == toLONG(RequestState::Sending)) &&
+        m_streamObject->IsTerminateStream())
+    {
+        CancelRequest();
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
@@ -1071,25 +1083,15 @@ TransferObject::CancelRequest()
 
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
-void TransferObject::CompleteRequest(
-    ULONGLONG completedTimeUs,
+void TransferObject::SetCompletionTime(
     ULONGLONG qpcPosition,
-    ULONGLONG periodUs,
     ULONGLONG periodQPCPosition
 )
 {
-    // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
-    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "%u, %llu, %llu, %llu, %llu", m_index, completedTimeUs, qpcPosition, periodUs, periodQPCPosition);
     WdfSpinLockAcquire(m_spinLock);
-
-    InterlockedExchange(&m_requestState, toLONG(RequestState::Idle));
-    m_completedTimeUs = completedTimeUs;
-    m_periodUs = periodUs;
     m_qpcPosition = qpcPosition;
     m_periodQPCPosition = periodQPCPosition;
     WdfSpinLockRelease(m_spinLock);
-
-    // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
 }
 
 _Use_decl_annotations_
@@ -1165,11 +1167,21 @@ TransferObject::UpdateTransferredBytesInThisIrp(ULONG & transferredBytesInThisIr
                 }
                 else
                 {
-                    ULONG length = m_urb->UrbIsochronousTransfer.IsoPacket[i].Length;
+                    const ULONG length = m_isoPacketLength[i];
+                    if (length != m_urb->UrbIsochronousTransfer.IsoPacket[i].Length)
+                    {
+                        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "IN frame %u packet %u: rejected %u bytes, capacity %u bytes", m_urb->UrbIsochronousTransfer.StartFrame, i, m_urb->UrbIsochronousTransfer.IsoPacket[i].Length, m_isoPacketSize);
+                        status = STATUS_DEVICE_DATA_ERROR;
+                        if (invalidPacket != nullptr)
+                        {
+                            ++(*invalidPacket);
+                        }
+                        continue;
+                    }
                     transferredBytesInThisIrp += length;
-                    // Detect when a sample ends in the middle of a packet.
-                    if (((length % (m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock) != 0) || (((length < m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock * (m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.SamplesPerPacket - 1)) ||
-                                                                                                                                  (length > m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock * (m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.SamplesPerPacket + 1))))))
+                    const auto & input = m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty;
+                    const ULONG samples = length / input.BytesPerBlock;
+                    if ((samples + 1 < input.SamplesPerPacket) || (samples > input.SamplesPerPacket + 1))
                     {
                         if (m_lockDelayCount == 0)
                         {
@@ -1217,7 +1229,7 @@ TransferObject::UpdateTransferredBytesInThisIrp(ULONG & transferredBytesInThisIr
                 // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - [%d] length = %d, status = %!STATUS!", i, m_urb->UrbIsochronousTransfer.IsoPacket[i].Length, usbdStatus);
                 if (!USBD_SUCCESS(usbdStatus))
                 {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "out frame %u iso packet %d : failed with status %08x, %d bytes, packet head %02x %02x %02x %02x", m_urb->UrbIsochronousTransfer.StartFrame, i, usbdStatus, m_urb->UrbIsochronousTransfer.IsoPacket[i].Length, m_dataBuffer[m_urb->UrbIsochronousTransfer.IsoPacket[i].Offset], m_dataBuffer[m_urb->UrbIsochronousTransfer.IsoPacket[i].Offset + 1], m_dataBuffer[m_urb->UrbIsochronousTransfer.IsoPacket[i].Offset + 2], m_dataBuffer[m_urb->UrbIsochronousTransfer.IsoPacket[i].Offset + 3]);
+                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "OUT frame %u iso packet %u at index %d: failed with status %08x, requested %u bytes", m_urb->UrbIsochronousTransfer.StartFrame, i, m_index, usbdStatus, m_isoPacketLength[i]);
                     status = STATUS_UNSUCCESSFUL;
                     // SPEC-COMPLIANT: No error handling needed for now - may be revisited if requirements change
                 }
@@ -1232,7 +1244,7 @@ TransferObject::UpdateTransferredBytesInThisIrp(ULONG & transferredBytesInThisIr
                     // For this reason, it is not possible to detect when a sample ends in the middle of a packet.
 
                     // detecting sampling rate
-                    ULONG length = m_urb->UrbIsochronousTransfer.IsoPacket[i].Length;
+                    ULONG length = m_isoPacketLength[i];
                     bool  updated = m_streamObject->CalculateSampleRate(false, m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock, m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.PacketsPerSec, length, measuredSampleRate);
                     m_audioIsochronousEngine->SetMeasuredSampleRate(false, measuredSampleRate);
                     if (updated)
@@ -1241,22 +1253,23 @@ TransferObject::UpdateTransferredBytesInThisIrp(ULONG & transferredBytesInThisIr
                     }
                 }
             }
-            // For isochronous out, IsoPacket[].Length field is not updated by the USB stack.
-            transferredBytesInThisIrp = m_urb->UrbIsochronousTransfer.TransferBufferLength;
+            // Count the scheduled span even when a failed OUT reports fewer bytes.
+            transferredBytesInThisIrp = m_totalProcessedBytesSoFar[m_numIsoPackets - 1] + m_isoPacketLength[m_numIsoPackets - 1];
         }
         break;
         case IsoDirection::Feedback: {
             for (ULONG i = 0; i < m_urb->UrbIsochronousTransfer.NumberOfPackets; ++i)
             {
                 USBD_STATUS usbdStatus = m_urb->UrbIsochronousTransfer.IsoPacket[i].Status;
-                if (!USBD_SUCCESS(usbdStatus))
+                const ULONG length = m_urb->UrbIsochronousTransfer.IsoPacket[i].Length;
+                if (!USBD_SUCCESS(usbdStatus) || ((length != 3) && (length != 4)) || (length > m_isoPacketSize))
                 {
-                    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "feedback frame %u iso packet %d : failed with status %08x, %d bytes", m_urb->UrbIsochronousTransfer.StartFrame, i, usbdStatus, m_urb->UrbIsochronousTransfer.IsoPacket[i].Length);
+                    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "Ignoring incomplete feedback frame %u, packet %u, status %08x, %u bytes", m_urb->UrbIsochronousTransfer.StartFrame, i, usbdStatus, length);
                     status = STATUS_UNSUCCESSFUL;
                 }
                 else
                 {
-                    transferredBytesInThisIrp += m_urb->UrbIsochronousTransfer.IsoPacket[i].Length;
+                    transferredBytesInThisIrp += length;
                 }
             }
         }
@@ -1280,24 +1293,29 @@ NONPAGED_CODE_SEG
 void TransferObject::RecordIsoPacketLength()
 {
     ULONG totalProcessedBytes = 0;
+    const ULONG bytesPerBlock = m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock;
 
     ASSERT(m_direction == IsoDirection::In);
     ASSERT(m_urb != nullptr);
     ASSERT(m_urb->UrbIsochronousTransfer.NumberOfPackets == m_numIsoPackets);
 
-    for (ULONG i = 0; i < m_urb->UrbIsochronousTransfer.NumberOfPackets; ++i)
+    WdfSpinLockAcquire(m_spinLock);
+    for (ULONG i = 0; i < m_numIsoPackets; ++i)
     {
         // Treat failed packets (for example, ones that were not accessed because the URB
         // was late) as empty, so stale buffer contents are not delivered as captured audio.
         ULONG length = m_urb->UrbIsochronousTransfer.IsoPacket[i].Length;
-        if (!USBD_SUCCESS(m_urb->UrbIsochronousTransfer.IsoPacket[i].Status) || (length > m_isoPacketSize))
+        if (!USBD_SUCCESS(m_urb->UrbIsochronousTransfer.IsoPacket[i].Status) || (length > m_isoPacketSize) || (length % bytesPerBlock != 0))
         {
             length = 0;
         }
+        m_isoPacketBuffer[i] = &m_dataBuffer[i * m_isoPacketSize];
         m_totalProcessedBytesSoFar[i] = totalProcessedBytes;
         m_isoPacketLength[i] = length;
         totalProcessedBytes += length;
     }
+    ++m_packetGeneration;
+    WdfSpinLockRelease(m_spinLock);
 }
 
 _Use_decl_annotations_
@@ -1332,11 +1350,8 @@ bool TransferObject::IsEmptyInputUrb()
 }
 
 //
-// A packet that failed, or an IN URB that came back with every packet still at its armed
-// length of 0 (the controller never accessed it), carries no data even though bus time passed
-// and the device produced audio. Counting such packets as empty shifts capture, and the output
-// sized from it, against the device clock for the rest of the stream. Replace them with silence
-// of the expected length instead. replaceAll replaces every packet in the URB.
+// Keep the capture timeline moving after a failed packet or a short run of entirely
+// empty transfers. A successful zero length alone doesn't tell us why the data is missing.
 //
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
@@ -1383,6 +1398,8 @@ ULONG TransferObject::ReplaceLostInputPackets(
                 continue;
             }
 
+            const auto & original = m_urb->UrbIsochronousTransfer.IsoPacket[i];
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "IN frame %u index %d packet %u before replacement: status %08x, %u bytes, substituting %u bytes", m_urb->UrbIsochronousTransfer.StartFrame, m_index, i, original.Status, original.Length, bytes);
             RtlZeroMemory(&m_dataBuffer[offset], bytes);
             m_urb->UrbIsochronousTransfer.IsoPacket[i].Length = bytes;
             m_urb->UrbIsochronousTransfer.IsoPacket[i].Status = USBD_STATUS_SUCCESS;
@@ -1391,7 +1408,7 @@ ULONG TransferObject::ReplaceLostInputPackets(
 
         if (replaced != 0)
         {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "in frame %u : %u of %u packets lost (%s), replaced with silence", m_urb->UrbIsochronousTransfer.StartFrame, replaced, m_urb->UrbIsochronousTransfer.NumberOfPackets, replaceAll ? "not accessed" : "failed");
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "IN frame %u index %d: %u of %u packets (%s) replaced with silence", m_urb->UrbIsochronousTransfer.StartFrame, m_index, replaced, m_urb->UrbIsochronousTransfer.NumberOfPackets, replaceAll ? "empty transfer" : "failed");
         }
     }
 
@@ -1414,19 +1431,16 @@ ULONG TransferObject::GetFeedbackSum(ULONG & validFeedback)
     for (ULONG i = 0; i < m_urb->UrbIsochronousTransfer.NumberOfPackets; ++i)
     {
 
-        PUCHAR inBuffer = (PUCHAR)(m_dataBuffer) + m_urb->UrbIsochronousTransfer.IsoPacket[i].Offset;
-        ULONG  feedbackValue = 0;
-
-        if (m_urb->UrbIsochronousTransfer.IsoPacket[i].Length == 3)
+        // The packet can be unaligned, and full-speed feedback is only three bytes.
+        ULONG feedbackValue = 0;
+        const ULONG length = m_urb->UrbIsochronousTransfer.IsoPacket[i].Length;
+        if (((length != 3) && (length != sizeof(feedbackValue))) || (length > m_isoPacketSize))
         {
-            // If the length is 3 bytes, the value is treated as a 24-bit fixed-point number in 10.14 format.
-            feedbackValue = ((ULONG)inBuffer[0]) | (((ULONG)inBuffer[1]) << 8) | (((ULONG)inBuffer[2]) << 16);
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Invalid feedback packet %u, %u bytes", i, length);
+            validFeedback = 0;
+            return 0;
         }
-        else
-        {
-            // If the length is any other value, the value is treated as a 32-bit fixed-point number in 16.16 format.
-            feedbackValue = *(PULONG)inBuffer;
-        }
+        RtlCopyMemory(&feedbackValue, m_isoPacketBuffer[i], length);
         if (m_lockDelayCount != 0)
         {
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "feedback frame %u, value %08x, LOCK DELAY ENABLED.", m_urb->UrbIsochronousTransfer.StartFrame, feedbackValue);
@@ -1456,7 +1470,7 @@ void TransferObject::UpdatePositionsIn(ULONG transferredSamplesInThisIrp)
 
     for (ULONG i = 0; i < m_urb->UrbIsochronousTransfer.NumberOfPackets; ++i)
     {
-        m_streamObject->UpdatePositionsIn(m_urb->UrbIsochronousTransfer.IsoPacket[i].Length);
+        m_streamObject->UpdatePositionsIn(m_isoPacketLength[i]);
     }
     m_feedbackSamples = transferredSamplesInThisIrp;
 }
@@ -1551,60 +1565,33 @@ TransferObject::GetTransferredBytesInThisIrp()
 }
 
 _Use_decl_annotations_
-PAGED_CODE_SEG
-PUCHAR
-TransferObject::GetRecordedIsoPacketBuffer(
-    ULONG isoPacket
+NONPAGED_CODE_SEG
+bool TransferObject::GetRecordedIsoPacket(
+    ULONG     isoPacket,
+    LONGLONG  generation,
+    PUCHAR &  buffer,
+    ULONG &   length,
+    ULONG &   processedBytes
 )
 {
-    PAGED_CODE();
-
-    ASSERT(isoPacket < ARRAYSIZE(m_isoPacketBuffer));
-
-    if (isoPacket >= ARRAYSIZE(m_isoPacketBuffer))
+    if (isoPacket >= m_numIsoPackets)
     {
-        return nullptr;
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Packet %u outside transfer of %u packets", isoPacket, m_numIsoPackets);
+        return false;
     }
 
-    return m_isoPacketBuffer[isoPacket];
-}
-
-_Use_decl_annotations_
-PAGED_CODE_SEG
-ULONG
-TransferObject::GetRecordedIsoPacketLength(
-    ULONG isoPacket
-)
-{
-    PAGED_CODE();
-
-    ASSERT(isoPacket < ARRAYSIZE(m_isoPacketLength));
-
-    if (isoPacket >= ARRAYSIZE(m_isoPacketLength))
+    // A completion can recycle this slot after the mixer reads the completed
+    // packet counts. Read the pointer, length and timestamp offset together.
+    WdfSpinLockAcquire(m_spinLock);
+    const bool ready = (m_packetGeneration != 0) && (!generation || (generation == m_packetGeneration));
+    if (ready)
     {
-        return 0;
+        buffer = m_isoPacketBuffer[isoPacket];
+        length = m_isoPacketLength[isoPacket];
+        processedBytes = m_totalProcessedBytesSoFar[isoPacket];
     }
-
-    return m_isoPacketLength[isoPacket];
-}
-
-_Use_decl_annotations_
-PAGED_CODE_SEG
-ULONG
-TransferObject::GetTotalProcessedBytesSoFar(
-    ULONG isoPacket
-)
-{
-    PAGED_CODE();
-
-    ASSERT(isoPacket < ARRAYSIZE(m_totalProcessedBytesSoFar));
-
-    if (isoPacket >= ARRAYSIZE(m_totalProcessedBytesSoFar))
-    {
-        return 0;
-    }
-
-    return m_totalProcessedBytesSoFar[isoPacket];
+    WdfSpinLockRelease(m_spinLock);
+    return ready;
 }
 
 _Use_decl_annotations_

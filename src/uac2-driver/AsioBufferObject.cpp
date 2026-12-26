@@ -934,7 +934,7 @@ bool AsioBufferObject::EvaluatePositionAndNotifyIfNeeded(
     ULONGLONG  lastAsioNotifyPCUs,
     ULONGLONG  asioNotifyCount,
     LONG       prevAsioMeasuredPeriodUs,
-    LONG       curClientProcessingTimeUs,
+    LONG       outputReadyDelayUs,
     LONG &     curAsioMeasuredPeriodUs,
     const bool hasInputIsochronousInterface,
     const bool hasOutputIsochronousInterface
@@ -974,7 +974,10 @@ bool AsioBufferObject::EvaluatePositionAndNotifyIfNeeded(
         {
             KeSetEvent(m_userNotificationEvent, IO_SOUND_INCREMENT, FALSE);
         }
-        curAsioMeasuredPeriodUs = (LONG)(currentTimePCUs - lastAsioNotifyPCUs);
+        if (lastAsioNotifyPCUs && (currentTimePCUs > lastAsioNotifyPCUs))
+        {
+            curAsioMeasuredPeriodUs = (LONG)min(currentTimePCUs - lastAsioNotifyPCUs, MAXLONG);
+        }
         ULONG minimumPeriod = m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleRate / 1000;
         if (minimumPeriod < m_bufferPeriod)
         {
@@ -983,20 +986,13 @@ bool AsioBufferObject::EvaluatePositionAndNotifyIfNeeded(
         LONG thresholdUs = (LONG)((LONGLONG)(minimumPeriod + (m_audioIsochronousEngine->GetUsbLatency().OutputDriverBuffer)) * 1000000LL / m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleRate);
         if ((m_bufferLength * 1000 >= m_bufferPeriod) && (asioNotifyCount >= 2) && (curAsioMeasuredPeriodUs > thresholdUs))
         {
-            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_ASIO, "dropout detected. Callback period now %dus, last %dus, threshold %dus, processing %dus.", curAsioMeasuredPeriodUs, prevAsioMeasuredPeriodUs, thresholdUs, curClientProcessingTimeUs);
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_ASIO, "ASIO notification interval %dus, last %dus, threshold %dus, output ready %dus.", curAsioMeasuredPeriodUs, prevAsioMeasuredPeriodUs, thresholdUs, outputReadyDelayUs);
 
-            m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedCallbackPeriod, curAsioMeasuredPeriodUs);
+            m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::NotificationInterval, curAsioMeasuredPeriodUs);
         }
     }
 
     return asioNotify;
-}
-
-_Use_decl_annotations_
-NONPAGED_CODE_SEG
-bool AsioBufferObject::IsRecHeaderRegistered() const
-{
-    return (m_recHeader != nullptr);
 }
 
 _Use_decl_annotations_
@@ -1032,6 +1028,7 @@ void AsioBufferObject::ResetPositions()
     if (m_recHeader != nullptr)
     {
         InterlockedExchange(&m_recHeader->ReadyBuffers, 0);
+        InterlockedAnd((PLONG)&m_recHeader->DeviceStatus, ~toInt(DeviceStatuses::OverloadDetected));
         _InterlockedExchange64((volatile LONG64 *)&m_recHeader->PlayBufferPosition, 0LL);
         _InterlockedExchange64((volatile LONG64 *)&m_recHeader->RecCurrentPosition, 0LL);
         // The user-mode driver starts each session expecting the first notification at position 0,

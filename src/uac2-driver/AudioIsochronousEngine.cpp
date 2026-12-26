@@ -1116,7 +1116,6 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
 
     m_streamObject->SetStartIsoFrame(GetCurrentFrame(m_deviceContext), m_audioStreamPropertySet.InternalParameters.OutputFrameDelay);
     m_streamObject->SetIsoFrameDelay(m_audioStreamPropertySet.InternalParameters.FirstPacketLatency);
-    m_streamObject->ResetIsoRequestCompletionTime();
     m_streamObject->SaveStartPCUs();
 
     for (ULONG i = 0; i < m_audioStreamPropertySet.IrpNumber; i++)
@@ -1135,6 +1134,13 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
         {
             status = StartTransfer(m_streamObject, i, IsoDirection::Out);
         }
+        RETURN_NTSTATUS_IF_FAILED(status);
+    }
+    // Even the first WdfRequestSend can complete inline. Do not resubmit a
+    // slot ahead of the remaining initial requests on its pipe.
+    for (int i = 0; i < toInt(IsoDirection::NumOfIsoDirection); ++i)
+    {
+        status = DrainIsoCompletions(m_streamObject, static_cast<IsoDirection>(i));
         RETURN_NTSTATUS_IF_FAILED(status);
     }
     m_streamObject->SetMixingEngineThreadReady();
@@ -1162,6 +1168,7 @@ NTSTATUS AudioIsochronousEngine::StartTransfer(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
     IF_TRUE_ACTION_JUMP(streamObject == nullptr, status = STATUS_INVALID_PARAMETER, StartTransfer_Exit);
+    IF_TRUE_ACTION_JUMP(streamObject->IsTerminateStream(), status = STATUS_CANCELLED, StartTransfer_Exit);
     IF_TRUE_ACTION_JUMP(m_contiguousMemory == nullptr, status = STATUS_INVALID_PARAMETER, StartTransfer_Exit);
 
     dataBuffer = m_contiguousMemory->GetDataBuffer(index, m_audioStreamPropertySet.IrpNumber, direction, &dataBufferSize);
@@ -1379,7 +1386,8 @@ NTSTATUS AudioIsochronousEngine::InitializeIsoUrbOut(
         asap = true;
     }
 
-    status = transferObject->SetUrbIsochronousParametersOutput(startFrame, m_outputInterfaceAndPipe.Pipe, asap, USBAudioAcxDriverEvtIsoRequestContextCleanup);
+    const bool clearOutput = HasInputIsochronousInterface() && (InterlockedCompareExchange(&m_startCounterAsio, 0, 0) != 0);
+    status = transferObject->SetUrbIsochronousParametersOutput(startFrame, m_outputInterfaceAndPipe.Pipe, asap, clearOutput, USBAudioAcxDriverEvtIsoRequestContextCleanup);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
     return status;
@@ -1433,37 +1441,28 @@ NTSTATUS AudioIsochronousEngine::ProcessTransferIn(
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    USBD_STATUS usbdStatus = transferObject->GetUSBDStatus();
-    if (!USBD_SUCCESS(usbdStatus))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "in frame %u : urb failed with status %08x", transferObject->GetStartFrame(), usbdStatus);
-    }
-
+    ULONG replaced = 0;
     if (streamObject->IsIoSteady() && (transferObject->GetLockDelayCount() == 0))
     {
         const bool emptyUrb = transferObject->IsEmptyInputUrb();
-        transferObject->ReplaceLostInputPackets(streamObject->TrackEmptyInputUrb(emptyUrb));
+        replaced = transferObject->ReplaceLostInputPackets(streamObject->TrackEmptyInputUrb(emptyUrb));
     }
 
     ULONG transferredBytesInThisIrp = 0;
     ULONG invalidPacket = 0;
+    const ULONG expiredBytes = transferObject->GetTransferredBytesInThisIrp();
+    // The mixer, sample counters and implicit feedback must use the same lengths.
+    transferObject->RecordIsoPacketLength();
     status = transferObject->UpdateTransferredBytesInThisIrp(transferredBytesInThisIrp, &invalidPacket);
     ULONG transferredSamplesInThisIrp = transferredBytesInThisIrp / m_audioStreamPropertySet.InputProperty.BytesPerBlock;
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "in frame %u : transfer bytes in this irp = %d", transferObject->GetStartFrame(), transferredBytesInThisIrp);
 
-    if (!NT_SUCCESS(status))
+    if (((replaced != 0) || !NT_SUCCESS(status)) && USBD_SUCCESS(transferObject->GetUSBDStatus()))
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Input irp at index %d failed (%!STATUS!), but will be reused.", transferObject->GetIndex(), status);
-        status = STATUS_SUCCESS;
+        streamObject->ReportAudioLoss();
+        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::AudioPacketLoss, toULONG(IsoDirection::In));
     }
-
-    if (NT_SUCCESS(status))
-    {
-        // Update the number of completed packets recorded in the streamObject
-        streamObject->UpdateCompletedPacket(TRUE, transferObject->GetIndex(), transferObject->GetNumberOfPacketsInThisIrp());
-
-        transferObject->RecordIsoPacketLength();
-    }
+    streamObject->UpdateCompletedPacket(TRUE, transferObject->GetIndex(), transferObject->GetNumberOfPacketsInThisIrp(), expiredBytes);
 
     bool isLockDelay = transferObject->DecrementLockDelayCount();
 
@@ -1484,13 +1483,8 @@ NTSTATUS AudioIsochronousEngine::ProcessTransferIn(
 
     transferObject->CompensateNonFeedbackOutput(transferredSamplesInThisIrp);
 
-    if (NT_SUCCESS(status))
-    {
-        streamObject->WakeupMixingEngineThread();
-    }
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
-    return status;
+    streamObject->WakeupMixingEngineThread();
+    return STATUS_SUCCESS;
 }
 
 NONPAGED_CODE_SEG
@@ -1504,44 +1498,26 @@ NTSTATUS AudioIsochronousEngine::ProcessTransferOut(
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    USBD_STATUS usbdStatus = transferObject->GetUSBDStatus();
-    if (!USBD_SUCCESS(usbdStatus))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "out frame %u : urb failed with status %08x", transferObject->GetStartFrame(), usbdStatus);
-    }
-
     ULONG transferredBytesInThisIrp = 0;
 
     status = transferObject->UpdateTransferredBytesInThisIrp(transferredBytesInThisIrp, nullptr);
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "out frame %u : transfer bytes in this irp = %d", transferObject->GetStartFrame(), transferredBytesInThisIrp);
 
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status) && USBD_SUCCESS(transferObject->GetUSBDStatus()))
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Output irp at index %d failed (%!STATUS!), but will be reused.", transferObject->GetIndex(), status);
-        status = STATUS_SUCCESS;
+        streamObject->ReportAudioLoss();
+        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::AudioPacketLoss, toULONG(IsoDirection::Out));
     }
 
-    if (NT_SUCCESS(status))
+    // Duplex packet positions count from the first IN transfer, including
+    // the initial silent cycles. Output-only streams use OUT as their clock.
+    if (HasInputIsochronousInterface() || (transferObject->GetLockDelayCount() == 0))
     {
-        if (transferObject->GetLockDelayCount() == 0)
-        {
-            // Determine whether the input is stable. Update the
-            // number of completed packets recorded in the
-            // streamObject.
-            streamObject->UpdateCompletedPacket(FALSE, transferObject->GetIndex(), transferObject->GetNumberOfPacketsInThisIrp());
-        }
-        streamObject->SetOutputStable();
+        streamObject->UpdateCompletedPacket(FALSE, transferObject->GetIndex(), transferObject->GetNumberOfPacketsInThisIrp(), transferredBytesInThisIrp);
     }
-
-    // transferObject->DumpUrbPacket("ProcessTransferOut");
-
-    if (NT_SUCCESS(status))
-    {
-        streamObject->WakeupMixingEngineThread();
-    }
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
-    return status;
+    streamObject->SetOutputStable();
+    streamObject->WakeupMixingEngineThread();
+    return STATUS_SUCCESS;
 }
 
 NONPAGED_CODE_SEG
@@ -1551,41 +1527,27 @@ NTSTATUS AudioIsochronousEngine::ProcessTransferFeedback(
     TransferObject * transferObject
 )
 {
-    NTSTATUS status = STATUS_SUCCESS;
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
-
-    USBD_STATUS usbdStatus = transferObject->GetUSBDStatus();
-    if (!USBD_SUCCESS(usbdStatus))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "feedback frame %u : urb failed with status %08x", transferObject->GetStartFrame(), usbdStatus);
-    }
-
     ULONG transferredBytesInThisIrp = 0;
     ULONG feedbackSum = 0;
     ULONG validFeedback = 0;
 
-    status = transferObject->UpdateTransferredBytesInThisIrp(transferredBytesInThisIrp, nullptr);
-
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Feedback irp at index %d failed (%!STATUS!), but will be reused.", transferObject->GetIndex(), status);
-        status = STATUS_SUCCESS;
-    }
-
-    if (NT_SUCCESS(status))
+    const NTSTATUS status = transferObject->UpdateTransferredBytesInThisIrp(transferredBytesInThisIrp, nullptr);
+    if (NT_SUCCESS(status) && USBD_SUCCESS(transferObject->GetUSBDStatus()))
     {
         feedbackSum = transferObject->GetFeedbackSum(validFeedback);
-
-        ULONG lastFeedbackSize = streamObject->UpdatePositionsFeedback(transferObject, feedbackSum, validFeedback);
-
-        transferObject->DecrementLockDelayCount();
-
-        transferObject->CompensateNonFeedbackOutput(lastFeedbackSize);
     }
 
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
-    return status;
+    const ULONG lastFeedbackSize = streamObject->UpdatePositionsFeedback(transferObject, feedbackSum, validFeedback);
+    transferObject->DecrementLockDelayCount();
+    if (validFeedback)
+    {
+        transferObject->CompensateNonFeedbackOutput(lastFeedbackSize);
+    }
+    else
+    {
+        transferObject->SetPresendSamples(0);
+    }
+    return STATUS_SUCCESS;
 }
 
 PAGED_CODE_SEG
@@ -1602,6 +1564,7 @@ AudioIsochronousEngine::StopIsoStream()
     // cancel irp
     if (m_streamObject != nullptr)
     {
+        m_streamObject->SetTerminateStream();
         m_streamObject->TerminateMixingEngineThread();
 
         status = m_streamObject->CancelRequestAll();
@@ -1670,183 +1633,111 @@ VOID AudioIsochronousEngine::IsoRequestCompletionRoutine(
     TransferObject *               transferObject
 )
 {
-    NTSTATUS    status = STATUS_SUCCESS;
-    USBD_STATUS usbdStatus = STATUS_SUCCESS;
-    ULONGLONG   currentTimeUs = 0ULL;
-    ULONGLONG   qpcPosition = 0ULL;
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
-
     ASSERT(streamObject != nullptr);
     ASSERT(transferObject != nullptr);
 
-    currentTimeUs = USBAudioAcxDriverStreamGetCurrentTimeUs(m_deviceContext, &qpcPosition);
+    ULONGLONG          qpcPosition = 0;
+    const ULONGLONG    currentTimeUs = USBAudioAcxDriverStreamGetCurrentTimeUs(m_deviceContext, &qpcPosition);
+    const NTSTATUS     status = completionParams->IoStatus.Status;
+    const USBD_STATUS  usbdStatus = transferObject->GetUSBDStatus();
+    const IsoDirection direction = transferObject->GetDirection();
 
-    status = completionParams->IoStatus.Status;
-    if (!NT_SUCCESS(status) && (status != STATUS_CANCELLED))
+    // The URB, MDL and packet buffers belong to the stream's transfer slot,
+    // not the request. Release the request even when a prior slot is missing.
+    transferObject->FreeRequest();
+    if (streamObject->IsTerminateStream() || (streamObject != m_streamObject))
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "frame %u : %s completion failed with status %!STATUS!", transferObject->GetStartFrame(), GetDirectionString(transferObject->GetDirection()), status);
+        return;
     }
 
-    usbdStatus = transferObject->GetUSBDStatus();
-    if (!USBD_SUCCESS(usbdStatus) && (usbdStatus != USBD_STATUS_CANCELED))
+    if ((status == STATUS_CANCELLED) || (usbdStatus == USBD_STATUS_CANCELED) || (status == STATUS_NO_SUCH_DEVICE) ||
+        (status == STATUS_DEVICE_NOT_CONNECTED) || (status == STATUS_DEVICE_REMOVED) || (status == STATUS_DELETE_PENDING) || (usbdStatus == USBD_STATUS_DEVICE_GONE))
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "frame %u : %s urb failed with status %08x", transferObject->GetStartFrame(), GetDirectionString(transferObject->GetDirection()), usbdStatus);
-        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::UrbFailed, usbdStatus);
-        if (status != STATUS_NO_SUCH_DEVICE) // STATUS_NO_SUCH_DEVICE: surprise remove
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%s transfer stopped at index %d, %!STATUS!, USB %08x", GetDirectionString(direction), transferObject->GetIndex(), status, usbdStatus);
+        streamObject->SetTerminateStream();
+        return;
+    }
+
+    if (!NT_SUCCESS(status) || !USBD_SUCCESS(usbdStatus))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%s frame %u completion failed at index %d, %!STATUS!, USB %08x", GetDirectionString(direction), transferObject->GetStartFrame(), transferObject->GetIndex(), status, usbdStatus);
+        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::UrbFailed, USBD_SUCCESS(usbdStatus) ? status : usbdStatus);
+        if (direction != IsoDirection::Feedback)
         {
-#if false
-			// TBD Add a recovery process
-#else
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "irp at index %d failed (%!STATUS!), but will be reused.", transferObject->GetIndex(), status);
-#endif
-            usbdStatus = USBD_STATUS_SUCCESS;
-            status = STATUS_SUCCESS;
+            streamObject->ReportAudioLoss();
         }
     }
 
-    if (transferObject != nullptr)
+    if (streamObject->QueueCompletion(transferObject, currentTimeUs, qpcPosition))
     {
-        ULONGLONG periodUs = 0ULL;
-        ULONGLONG periodQPC = 0ULL;
-
-        streamObject->CompleteRequest(transferObject->GetDirection(), currentTimeUs, qpcPosition, periodUs, periodQPC);
-        transferObject->CompleteRequest(currentTimeUs, qpcPosition, periodUs, periodQPC);
+        DrainIsoCompletions(streamObject, direction);
     }
+}
 
-    const bool isCurrentStream = (streamObject == m_streamObject);
-
-    if (NT_SUCCESS(status) && USBD_SUCCESS(usbdStatus) && (m_startCounterIsoStream != 0) && isCurrentStream)
+NONPAGED_CODE_SEG
+_Use_decl_annotations_
+NTSTATUS AudioIsochronousEngine::DrainIsoCompletions(
+    StreamObject * streamObject,
+    IsoDirection   direction
+)
+{
+    // The caller owns either a pending request, stream startup, or the mixer
+    // thread. Never wait for another callback or hold a spin lock across a send.
+    for (ULONG processed = 0; !streamObject->IsTerminateStream(); ++processed)
     {
-        //
-        // Enabling protection via StreamWaitLock results in a deadlock.
-        //
-        //		WdfWaitLockAcquire(m_deviceContext->StreamWaitLock, nullptr);
-        if (!streamObject->IsTerminateStream())
+        TransferObject * transfer = streamObject->TakeCompletion(direction, processed);
+        if (transfer == nullptr)
         {
-            switch (transferObject->GetDirection())
-            {
-            case IsoDirection::In: {
-                status = ProcessTransferIn(streamObject, transferObject);
-                if (!NT_SUCCESS(status))
-                {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "ProcessTransferIn failed %!STATUS!", status);
-
-                    goto IsoRequestCompletionRoutine_Exit;
-                }
-                // Since the URB is referenced in ProcessTransferIn, the parent request is released here.
-                status = transferObject->FreeRequest();
-                if (!NT_SUCCESS(status))
-                {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "FreeRequest failed %!STATUS!", status);
-
-                    goto IsoRequestCompletionRoutine_Exit;
-                }
-                status = InitializeIsoUrbIn(streamObject, transferObject, transferObject->GetNumPackets());
-                if (!NT_SUCCESS(status))
-                {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "InitializeIsoUrbIn failed %!STATUS!", status);
-
-                    goto IsoRequestCompletionRoutine_Exit;
-                }
-            }
-            break;
-            case IsoDirection::Out: {
-                status = ProcessTransferOut(streamObject, transferObject);
-                if (!NT_SUCCESS(status))
-                {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "ProcessTransferOut failed %!STATUS!", status);
-
-                    goto IsoRequestCompletionRoutine_Exit;
-                }
-
-                streamObject->SetOutputStreaming(transferObject->GetIndex(), transferObject->GetLockDelayCount());
-
-                // Since the URB is referenced in ProcessTransferOut, the parent request is released here.
-                status = transferObject->FreeRequest();
-                if (!NT_SUCCESS(status))
-                {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "FreeRequest failed %!STATUS!", status);
-
-                    goto IsoRequestCompletionRoutine_Exit;
-                }
-                status = InitializeIsoUrbOut(streamObject, transferObject, transferObject->GetNumPackets());
-                if (!NT_SUCCESS(status))
-                {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "InitializeIsoUrbOut failed %!STATUS!", status);
-
-                    goto IsoRequestCompletionRoutine_Exit;
-                }
-            }
-            break;
-            case IsoDirection::Feedback: {
-                status = ProcessTransferFeedback(streamObject, transferObject);
-                if (!NT_SUCCESS(status))
-                {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "ProcessTransferFeedback failed %!STATUS!", status);
-
-                    goto IsoRequestCompletionRoutine_Exit;
-                }
-                // Since the URB is referenced in ProcessTransferFeedback, the parent request is released here.
-                status = transferObject->FreeRequest();
-                if (!NT_SUCCESS(status))
-                {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "FreeRequest failed %!STATUS!", status);
-
-                    goto IsoRequestCompletionRoutine_Exit;
-                }
-
-                status = InitializeIsoUrbFeedback(streamObject, transferObject, transferObject->GetNumPackets());
-                if (!NT_SUCCESS(status))
-                {
-                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "InitializeIsoUrbFeedback failed %!STATUS!", status);
-
-                    goto IsoRequestCompletionRoutine_Exit;
-                }
-            }
-            break;
-            default:
-                break;
-            }
-
-            status = transferObject->SendIsochronousRequest(transferObject->GetDirection(), USBAudioAcxDriverEvtIsoRequestCompletionRoutine);
-            if (!NT_SUCCESS(status))
-            {
-                TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "SendIsochronousRequest failed %!STATUS!", status);
-
-                goto IsoRequestCompletionRoutine_Exit;
-            }
+            return STATUS_SUCCESS;
         }
-        else
+        NTSTATUS status = STATUS_INVALID_PARAMETER;
+        switch (direction)
         {
-            status = transferObject->FreeRequest();
-            if (!NT_SUCCESS(status))
+        case IsoDirection::In:
+            status = ProcessTransferIn(streamObject, transfer);
+            if (NT_SUCCESS(status))
             {
-                TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "FreeRequest failed %!STATUS!", status);
-
-                goto IsoRequestCompletionRoutine_Exit;
+                status = InitializeIsoUrbIn(streamObject, transfer, transfer->GetNumPackets());
             }
+            break;
+        case IsoDirection::Out:
+            status = ProcessTransferOut(streamObject, transfer);
+            if (NT_SUCCESS(status))
+            {
+                streamObject->SetOutputStreaming(transfer->GetIndex(), transfer->GetLockDelayCount());
+                status = InitializeIsoUrbOut(streamObject, transfer, transfer->GetNumPackets());
+            }
+            break;
+        case IsoDirection::Feedback:
+            status = ProcessTransferFeedback(streamObject, transfer);
+            if (NT_SUCCESS(status))
+            {
+                status = InitializeIsoUrbFeedback(streamObject, transfer, transfer->GetNumPackets());
+            }
+            break;
+        default:
+            ASSERT(false);
+            break;
         }
-        //		WdfWaitLockRelease(m_deviceContext->StreamWaitLock);
-    }
-    else
-    {
-        //
-        // Canceled (StopIsoStream), failed, or not streaming, or stale stream (StopIsoStream timed out): do not re-send.
-        // The completion path owns the request, so delete it here.
-        //
-        status = transferObject->FreeRequest();
+
+        if (NT_SUCCESS(status))
+        {
+            if (streamObject->IsTerminateStream())
+            {
+                transfer->FreeRequest();
+                return STATUS_CANCELLED;
+            }
+            status = transfer->SendIsochronousRequest(direction, USBAudioAcxDriverEvtIsoRequestCompletionRoutine);
+        }
         if (!NT_SUCCESS(status))
         {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "FreeRequest failed %!STATUS!", status);
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Cannot resubmit %s transfer at index %d: %!STATUS!", GetDirectionString(direction), transfer->GetIndex(), status);
+            transfer->FreeRequest();
+            streamObject->SetTerminateStream();
+            return status;
         }
     }
-
-IsoRequestCompletionRoutine_Exit:
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
-
-    return;
+    return STATUS_CANCELLED;
 }
 
 PAGED_CODE_SEG

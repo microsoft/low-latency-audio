@@ -59,34 +59,18 @@ _Use_decl_annotations_
 NONPAGED_CODE_SEG
 void ErrorStatistics::LogErrorOccurrence(ErrorStatus errorStatus, ULONG option)
 {
-    int errorStatusIndex = static_cast<int>(errorStatus);
-
-    switch (errorStatus)
+    const ULONG index = static_cast<ULONG>(errorStatus);
+    if ((index == 0) || (index >= ARRAYSIZE(m_driverError)))
     {
-    case ErrorStatus::IllegalBusTime:
-        InterlockedIncrement((PLONG)&m_driverError[errorStatusIndex]);
-        break;
-    case ErrorStatus::VendorControlFailed:
-    case ErrorStatus::DropoutDetectedInDPC:
-    case ErrorStatus::DropoutDetectedLongClientProcessingTime:
-    case ErrorStatus::DropoutDetectedElapsedTime:
-    case ErrorStatus::UrbFailed:
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Unknown error statistic %u", index);
+        return;
+    }
+    InterlockedIncrement((PLONG)&m_driverError[index]);
+    InterlockedExchange((PLONG)&m_driverErrorOption[index], option);
+    if ((errorStatus == ErrorStatus::VendorControlFailed) || (errorStatus == ErrorStatus::UrbFailed) ||
+        (errorStatus == ErrorStatus::AudioPacketLoss) || (errorStatus == ErrorStatus::BufferOverrun))
+    {
         InterlockedIncrement((PLONG)&m_totalDriverError);
-        InterlockedIncrement((PLONG)&m_driverError[0]);
-        InterlockedIncrement((PLONG)&m_driverError[errorStatusIndex]);
-        m_driverErrorOption[errorStatusIndex] = option;
-        break;
-    case ErrorStatus::DropoutDetectedSafetyOffset: // only m_totalDriverError, m_driverError
-        InterlockedIncrement((PLONG)&m_totalDriverError);
-        InterlockedIncrement((PLONG)&m_driverError[errorStatusIndex]);
-        m_driverErrorOption[errorStatusIndex] = option;
-        break;
-    case ErrorStatus::DropoutDetectedCallbackPeriod: // only m_driverError
-        InterlockedIncrement((PLONG)&m_driverError[errorStatusIndex]);
-        m_driverErrorOption[errorStatusIndex] = option;
-        break;
-    default:
-        break;
     }
 }
 
@@ -114,9 +98,9 @@ void ErrorStatistics::Report()
 {
     PAGED_CODE();
 
-    TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, " ErrorStatistics 0x%x, 0x%x, 0x%x", m_deviceStatus, m_totalDriverError, m_totalBusError);
+    TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, " ErrorStatistics since device start: status 0x%x, driver errors 0x%x, bus errors 0x%x", m_deviceStatus, m_totalDriverError, m_totalBusError);
 
-    for (ULONG index = 0; index < UAC_MAX_DETECTED_ERROR; index++)
+    for (ULONG index = 1; index < ARRAYSIZE(m_driverError); index++)
     {
         if ((m_driverError[index] != 0) ||
             (m_driverErrorOption[index] != 0) ||
@@ -136,29 +120,35 @@ const char * ErrorStatistics::GetStatusString(int index) const
 
     switch ((ErrorStatus)index)
     {
-    case ErrorStatus::IllegalBusTime:
-        string = "illegal bus time";
+    case ErrorStatus::BusTimeEstimate:
+        string = "USB frame estimate (frames)";
         break;
     case ErrorStatus::VendorControlFailed:
         string = "vendor control failed";
         break;
-    case ErrorStatus::DropoutDetectedInDPC:
-        string = "dropout detected in DPC";
+    case ErrorStatus::MixerWait:
+        string = "mixer wait for completion (us)";
         break;
-    case ErrorStatus::DropoutDetectedLongClientProcessingTime:
-        string = "dropout detected long client processing time";
+    case ErrorStatus::OutputReadyDelay:
+        string = "time to observe ASIO output ready (us)";
         break;
-    case ErrorStatus::DropoutDetectedSafetyOffset:
-        string = "dropout detected safety offset";
+    case ErrorStatus::LowOutputLead:
+        string = "output lead below minimum (USB frames)";
         break;
-    case ErrorStatus::DropoutDetectedCallbackPeriod:
-        string = "dropout detected callback period";
+    case ErrorStatus::NotificationInterval:
+        string = "long ASIO notification interval (us)";
         break;
-    case ErrorStatus::DropoutDetectedElapsedTime:
-        string = "dropout detected elapsed time";
+    case ErrorStatus::CompletionGap:
+        string = "long USB completion interval (us)";
         break;
     case ErrorStatus::UrbFailed:
         string = "urb failed";
+        break;
+    case ErrorStatus::AudioPacketLoss:
+        string = "transfer with failed or replaced audio packets";
+        break;
+    case ErrorStatus::BufferOverrun:
+        string = "USB ring underrun or overrun";
         break;
     default:
         break;

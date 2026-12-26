@@ -1,0 +1,70 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License
+
+#pragma once
+
+// Mixer-side position in one USB pipe. Packet lengths can change on every
+// trip around the ring. Never count a recycled slot toward an older packet.
+struct IsoPacketCursor
+{
+    LONGLONG Bytes{0};
+    LONGLONG MissingBytes{0};
+    ULONG    Offset{0};
+
+    LONGLONG NextPacket(LONGLONG processed) const
+    {
+        // The packet counter includes a packet with an unfinished tail.
+        return processed - (Offset ? 1 : 0);
+    }
+
+    ULONG Take(ULONG availableBytes, LONGLONG creditBytes)
+    {
+        if (creditBytes <= 0)
+        {
+            return 0;
+        }
+        const ULONG bytes = creditBytes < availableBytes ? (ULONG)creditBytes : availableBytes;
+        Offset = bytes < availableBytes ? Offset + bytes : 0;
+        Bytes += bytes;
+        return bytes;
+    }
+
+    bool Expire(LONGLONG firstAvailable, LONGLONG expiredBytes, LONGLONG & processed)
+    {
+        if (NextPacket(processed) >= firstAvailable)
+        {
+            return false;
+        }
+        processed = firstAvailable;
+        Offset = 0;
+        const LONGLONG missing = expiredBytes - Bytes;
+        Bytes = expiredBytes;
+        if (missing <= 0)
+        {
+            return false;
+        }
+        MissingBytes += missing;
+        return true;
+    }
+
+    // A small lead while catching up can disappear at the very next completion.
+    bool HasTransferInHand(LONGLONG processed, LONGLONG firstAvailable, ULONG packetsPerIrp) const
+    {
+        return (MissingBytes == 0) && (NextPacket(processed) >= firstAvailable + packetsPerIrp);
+    }
+
+    // Consume the gap only as the host releases buffers, even if several
+    // rings expired while it was in a callback.
+    ULONG TakeMissing(LONGLONG creditFrames, ULONG bytesPerFrame, ULONG maxFrames)
+    {
+        if ((MissingBytes == 0) || (creditFrames <= 0))
+        {
+            return 0;
+        }
+        const ULONG frames = creditFrames < maxFrames ? (ULONG)creditFrames : maxFrames;
+        const ULONG limit = frames * bytesPerFrame;
+        const ULONG bytes = MissingBytes < limit ? (ULONG)MissingBytes : limit;
+        MissingBytes -= bytes;
+        return bytes;
+    }
+};

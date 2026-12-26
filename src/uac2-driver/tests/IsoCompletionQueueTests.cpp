@@ -1,0 +1,169 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License
+
+#include <windows.h>
+#include <cstdio>
+#include <cstdlib>
+#include "..\IsoCompletionQueue.h"
+#include "..\IsoPacketCursor.h"
+
+class TransferObject
+{
+};
+
+namespace
+{
+using Queue = IsoCompletionQueue<32>;
+TransferObject slots[32];
+
+void Check(bool condition, int line)
+{
+    if (!condition)
+    {
+        std::fprintf(stderr, "USB ring test failed at line %d\n", line);
+        std::exit(1);
+    }
+}
+#define CHECK(condition) Check((condition), __LINE__)
+
+void ReorderedCompletions()
+{
+    Queue queue;
+    Queue::Completion item{};
+    Queue::Interval period{};
+    CHECK(queue.Take(8, 0, item, period) == Queue::Result::Empty);
+
+    // Slot 2 returned after three later transfers. The next cycle must still
+    // follow the original USB submission order, not the order of the callbacks.
+    const ULONG order[] = {0, 1, 3, 4, 5, 2, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+    ULONG submitted = 0;
+    ULONGLONG lastTime = 0;
+    for (ULONG i = 0; i < ARRAYSIZE(order); ++i)
+    {
+        const ULONG slot = order[i];
+        if (!queue.Queue(slot, {&slots[slot], 100 + i, 1000 + i * 10}))
+        {
+            CHECK(submitted == 2);
+            continue;
+        }
+        ULONG processed = 0;
+        while (queue.Take(8, processed, item, period) == Queue::Result::Ready)
+        {
+            CHECK(item.Transfer == &slots[submitted % 8]);
+            CHECK(item.TimeUs >= lastTime && item.Qpc == item.TimeUs * 10);
+            CHECK(period.TimeUs == (lastTime ? item.TimeUs - lastTime : 0));
+            CHECK(period.Qpc == period.TimeUs * 10);
+            lastTime = item.TimeUs;
+            ++submitted;
+            ++processed;
+        }
+    }
+    CHECK(submitted == ARRAYSIZE(order));
+}
+
+void EarlyAndInlineCompletions(ULONG depth)
+{
+    Queue queue;
+    Queue::Completion item{};
+    Queue::Interval period{};
+    for (ULONG i = 0; i < depth; ++i)
+    {
+        CHECK(!queue.Queue(i, {&slots[i], 1, 1}));
+    }
+    for (ULONG i = 0; i < depth; ++i)
+    {
+        CHECK(queue.Take(depth, i, item, period) == Queue::Result::Ready);
+        CHECK(item.Transfer == &slots[i]);
+        CHECK(!queue.Queue(i, {&slots[i], 2, 2}));
+    }
+    CHECK(queue.Take(depth, depth, item, period) == Queue::Result::Defer);
+    for (ULONG i = 0; i < depth; ++i)
+    {
+        CHECK(queue.Take(depth, i, item, period) == Queue::Result::Ready);
+        CHECK(item.Transfer == &slots[i] && item.Qpc == 2);
+    }
+    CHECK(queue.Take(depth, depth, item, period) == Queue::Result::Empty);
+    CHECK(queue.Queue(0, {&slots[0], 3, 3}));
+}
+
+void PartialPacketAtDeadline()
+{
+    IsoPacketCursor cursor{};
+    LONGLONG processed = 8;
+    cursor.Bytes = 42 * 8;
+    CHECK(!cursor.Expire(8, 42 * 8, processed));
+    CHECK(cursor.Take(6 * 8, 8) == 8);
+    CHECK(cursor.Take(5 * 8, 8) == 8);
+    CHECK(cursor.Offset == 2 * 8);
+    CHECK(cursor.NextPacket(processed) == 7);
+    CHECK(cursor.Expire(8, 48 * 8, processed));
+    CHECK(cursor.Offset == 0);
+    CHECK(cursor.TakeMissing(0, 8, 6) == 0);
+    CHECK(cursor.TakeMissing(3, 8, 6) == 3 * 8);
+    CHECK(!cursor.Expire(8, 48 * 8, processed));
+    CHECK(cursor.TakeMissing(32, 8, 6) == 8);
+    CHECK(cursor.MissingBytes == 0);
+}
+
+void RecycledPacketLengths()
+{
+    // Four eight-packet transfers. A six-frame packet on one lap can
+    // contain only five frames on the next. Use the original byte count.
+    IsoPacketCursor cursor{};
+    LONGLONG processed = 0;
+    CHECK(!cursor.Expire(32 - 32, 0, processed));
+    CHECK(cursor.Expire(40 - 32, 47 * 8, processed));
+    CHECK(processed == 8);
+    CHECK(cursor.TakeMissing(32, 8, 6) == 6 * 8);
+    CHECK(cursor.Expire(112 - 32, (47 + 9 * 48) * 8, processed));
+    CHECK(processed == 80);
+    ULONG frames = 6;
+    while (cursor.MissingBytes)
+    {
+        const ULONG bytes = cursor.TakeMissing(32, 8, 6);
+        CHECK(bytes && bytes <= 6 * 8 && bytes % 8 == 0);
+        frames += bytes / 8;
+    }
+    CHECK(frames == 479 && cursor.Bytes == 479 * 8);
+    CHECK(cursor.TakeMissing(32, 8, 6) == 0);
+}
+
+void CatchUpAtFractionalRate()
+{
+    // A 10 ms pause at 44.1 kHz spans more than two four-transfer rings.
+    IsoPacketCursor cursor{};
+    LONGLONG processed = 0;
+    for (ULONG i = 1; i <= 10; ++i)
+    {
+        CHECK(cursor.Expire(i * 8, i * 441 / 10 * 6, processed));
+        CHECK(!cursor.HasTransferInHand(processed, i * 8, 8));
+    }
+    CHECK(cursor.MissingBytes == 441 * 6);
+    while (cursor.MissingBytes)
+    {
+        CHECK(cursor.TakeMissing(32, 6, 6) != 0);
+    }
+    CHECK(!cursor.HasTransferInHand(82, 80, 8));
+    CHECK(cursor.Take(5 * 6, 2 * 6) == 2 * 6);
+    CHECK(!cursor.HasTransferInHand(88, 80, 8));
+    CHECK(cursor.Take(3 * 6, 32 * 6) == 3 * 6);
+    CHECK(cursor.HasTransferInHand(88, 80, 8));
+
+    // Retiring empty packets advances the slot, but loses no audio.
+    CHECK(!cursor.Expire(88, cursor.Bytes, processed));
+    CHECK(processed == 88);
+    CHECK(cursor.Expire(96, cursor.Bytes + 44 * 6, processed));
+}
+}
+
+int main()
+{
+    ReorderedCompletions();
+    for (ULONG depth = 1; depth <= ARRAYSIZE(slots); ++depth)
+    {
+        EarlyAndInlineCompletions(depth);
+    }
+    PartialPacketAtDeadline();
+    RecycledPacketLengths();
+    CatchUpAtFractionalRate();
+}

@@ -124,6 +124,13 @@ class AudioIsochronousEngine
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
+    NTSTATUS DrainIsoCompletions(
+        _In_ StreamObject * streamObject,
+        _In_ IsoDirection   direction
+    );
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
     void
     SetMeasuredSampleRate(
         _In_ bool  isInput,
