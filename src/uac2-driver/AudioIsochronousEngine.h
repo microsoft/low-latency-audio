@@ -850,6 +850,19 @@ class AudioIsochronousEngine
   protected:
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
+    _Requires_lock_held_(m_streamWaitLock)
+    bool MatchesCurrentFormatLocked(
+        _In_ ULONG sampleRate,
+        _In_ ULONG formatType,
+        _In_ ULONG format,
+        _In_ ULONG bytesPerSampleIn,
+        _In_ ULONG validBitsPerSampleIn,
+        _In_ ULONG bytesPerSampleOut,
+        _In_ ULONG validBitsPerSampleOut
+    ) const;
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
     NTSTATUS IsCurrentDataFormatLocked(
         _In_ bool          isInput,
         _In_ ACXDATAFORMAT dataFormat,

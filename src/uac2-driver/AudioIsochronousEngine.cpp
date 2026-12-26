@@ -3212,6 +3212,31 @@ AudioIsochronousEngine::StreamReleaseHardware(
 
 PAGED_CODE_SEG
 _Use_decl_annotations_
+bool AudioIsochronousEngine::MatchesCurrentFormatLocked(
+    ULONG sampleRate,
+    ULONG formatType,
+    ULONG format,
+    ULONG bytesPerSampleIn,
+    ULONG validBitsPerSampleIn,
+    ULONG bytesPerSampleOut,
+    ULONG validBitsPerSampleOut
+) const
+{
+    PAGED_CODE();
+
+    const bool hasInput = HasInputIsochronousInterface();
+    const bool hasOutput = HasOutputIsochronousInterface();
+    const auto matches = [formatType, format](const AUDIO_PROPERTY & current, ULONG bytes, ULONG bits) {
+        return (current.FormatType == formatType) && (current.Format == format) &&
+               (current.BytesPerSample == bytes) && (current.ValidBitsPerSample == bits);
+    };
+    return (hasInput || hasOutput) && (m_audioStreamPropertySet.AudioProperty.SampleRate == sampleRate) &&
+           (!hasInput || matches(m_audioStreamPropertySet.InputProperty, bytesPerSampleIn, validBitsPerSampleIn)) &&
+           (!hasOutput || matches(m_audioStreamPropertySet.OutputProperty, bytesPerSampleOut, validBitsPerSampleOut));
+}
+
+PAGED_CODE_SEG
+_Use_decl_annotations_
 NTSTATUS
 AudioIsochronousEngine::IsCurrentDataFormatLocked(
     bool          isInput,
@@ -3266,55 +3291,8 @@ AudioIsochronousEngine::IsCurrentDataFormatLocked(
         }
     }
 
-    if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface() && m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
-    {
-        if ((m_audioStreamPropertySet.AudioProperty.SampleRate == AcxDataFormatGetSampleRate(dataFormat)) &&
-            (m_audioStreamPropertySet.InputProperty.FormatType == formatType) &&
-            (m_audioStreamPropertySet.InputProperty.Format == format) &&
-            (m_audioStreamPropertySet.InputProperty.BytesPerSample == desiredBytesPerSampleIn) &&
-            (m_audioStreamPropertySet.InputProperty.ValidBitsPerSample == desiredValidBitsPerSampleIn) &&
-            (m_audioStreamPropertySet.OutputProperty.FormatType == formatType) &&
-            (m_audioStreamPropertySet.OutputProperty.Format == format) &&
-            (m_audioStreamPropertySet.OutputProperty.BytesPerSample == desiredBytesPerSampleOut) &&
-            (m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample == desiredValidBitsPerSampleOut))
-        {
-            isMatched = true;
-        }
-        else
-        {
-            isMatched = false;
-        }
-    }
-    else if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
-    {
-        if ((m_audioStreamPropertySet.AudioProperty.SampleRate == AcxDataFormatGetSampleRate(dataFormat)) &&
-            (m_audioStreamPropertySet.InputProperty.FormatType == formatType) &&
-            (m_audioStreamPropertySet.InputProperty.Format == format) &&
-            (m_audioStreamPropertySet.InputProperty.BytesPerSample == desiredBytesPerSampleIn) &&
-            (m_audioStreamPropertySet.InputProperty.ValidBitsPerSample == desiredValidBitsPerSampleIn))
-        {
-            isMatched = true;
-        }
-        else
-        {
-            isMatched = false;
-        }
-    }
-    else if (m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
-    {
-        if ((m_audioStreamPropertySet.AudioProperty.SampleRate == AcxDataFormatGetSampleRate(dataFormat)) &&
-            (m_audioStreamPropertySet.OutputProperty.FormatType == formatType) &&
-            (m_audioStreamPropertySet.OutputProperty.Format == format) &&
-            (m_audioStreamPropertySet.OutputProperty.BytesPerSample == desiredBytesPerSampleOut) &&
-            (m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample == desiredValidBitsPerSampleOut))
-        {
-            isMatched = true;
-        }
-        else
-        {
-            isMatched = false;
-        }
-    }
+    isMatched = MatchesCurrentFormatLocked(AcxDataFormatGetSampleRate(dataFormat), formatType, format,
+                                          desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
 
@@ -4862,6 +4840,23 @@ NTSTATUS AudioIsochronousEngine::ActivateAudioInterfaceWithStreamStopped(
     // and restart it afterwards, the same way ChangeSampleRate does.
     //
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
+
+    // ASIO can join Windows audio without changing the pipes. Check the
+    // device clock too, since it can change outside the driver.
+    if ((m_startCounterWdmAudio != 0) && (m_startCounterIsoStream != 0) && (m_streamObject != nullptr) && NT_SUCCESS(m_lastActivationStatus) &&
+        MatchesCurrentFormatLocked(desiredSampleRate, desiredFormatType, desiredFormat,
+                                   desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut))
+    {
+        ULONG          sampleRate = 0;
+        const NTSTATUS clockStatus = m_usbAudioStreamInterfaceGroup->GetCurrentSampleFrequency(sampleRate);
+        if (NT_SUCCESS(clockStatus) && (sampleRate == desiredSampleRate) && !m_streamObject->IsTerminateStream())
+        {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, "Keeping the running USB stream at %u Hz", sampleRate);
+            return STATUS_SUCCESS;
+        }
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, "Restarting USB stream: clock %!STATUS!, %u Hz, requested %u Hz", clockStatus, sampleRate, desiredSampleRate);
+    }
+
     if (m_streamObject != nullptr)
     {
         if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
