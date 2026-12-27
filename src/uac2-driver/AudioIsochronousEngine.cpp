@@ -950,7 +950,9 @@ AudioIsochronousEngine::SetPipeInformation()
 
 PAGED_CODE_SEG
 _Use_decl_annotations_
-NTSTATUS AudioIsochronousEngine::StartIsoStream()
+NTSTATUS AudioIsochronousEngine::StartIsoStream(
+    bool startingAsio
+)
 {
     NTSTATUS status = STATUS_SUCCESS;
     bool     alreadyStreaming = false;
@@ -973,13 +975,14 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
         {
             InterlockedIncrement(&m_startCounterIsoStream);
             WdfWaitLockAcquire(m_asioWaitLock, nullptr);
-            // Only a running ASIO client paces the stream. When Windows audio starts the stream
-            // while ASIO is stopped, leave the ASIO buffers idle; StartAsioStream marks them ready.
-            if ((m_asioBufferObject != nullptr) && (m_startCounterAsio != 0))
+            // The first ASIO start isn't counted until this call succeeds.
+            // Publish its pacing mode before the mixer chooses the initial fill.
+            if ((m_asioBufferObject != nullptr) && (startingAsio || (m_startCounterAsio != 0)))
             {
                 m_asioBufferObject->SetReady();
             }
             WdfWaitLockRelease(m_asioWaitLock);
+            m_streamObject->SetMixingEngineThreadReady();
 
             NTSTATUS statusTemp = WdfDeviceStopIdle(m_deviceContext->Device, FALSE);
             if (NT_SUCCESS(statusTemp))
@@ -1143,8 +1146,6 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
         status = DrainIsoCompletions(m_streamObject, static_cast<IsoDirection>(i));
         RETURN_NTSTATUS_IF_FAILED(status);
     }
-    m_streamObject->SetMixingEngineThreadReady();
-
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
     return status;
 }
@@ -4246,16 +4247,7 @@ NTSTATUS AudioIsochronousEngine::StartAsioStream(
 
         if (m_startCounterWdmAudio == 0)
         {
-            status = StartIsoStream();
-            if (NT_SUCCESS(status))
-            {
-                AcquireAsioWaitLock();
-                if (m_asioBufferObject != nullptr)
-                {
-                    m_asioBufferObject->SetReady();
-                }
-                ReleaseAsioWaitLock();
-            }
+            status = StartIsoStream(true);
         }
         else
         {

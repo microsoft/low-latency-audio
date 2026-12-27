@@ -94,7 +94,9 @@ class AudioIsochronousEngine
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     NTSTATUS
-    StartIsoStream();
+    StartIsoStream(
+        _In_ bool startingAsio = false
+    );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG

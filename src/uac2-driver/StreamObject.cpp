@@ -1889,9 +1889,11 @@ void StreamObject::MixingEngineThreadMain(
             m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::MixerWait, (ULONG)min(elapsed, MAXULONG));
         }
 
-        const bool handleAsioBuffer = ((streamStatus == c_ioSteady) && (m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecBufferReady() && (m_outputRequireZeroFill == 0) && !IsFirstWakeUp());
-
-        const bool initializing = (m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsInitialized();
+        // A stopped host can keep its buffers. Only a running host paces duplex audio.
+        auto * const asioBuffer = m_audioIsochronousEngine->GetAsioBufferObject();
+        const bool   asioReady = (asioBuffer != nullptr) && asioBuffer->IsRecBufferReady();
+        const bool   handleAsioBuffer = (streamStatus == c_ioSteady) && asioReady && (m_outputRequireZeroFill == 0) && !IsFirstWakeUp();
+        const bool   initializing = asioReady && asioBuffer->IsInitialized();
         if (initializing)
         {
             m_asioReadyPosition = 0LL;
@@ -1906,16 +1908,16 @@ void StreamObject::MixingEngineThreadMain(
 
         if ((InterlockedExchange(&m_overloadDetected, FALSE) != FALSE) && handleAsioBuffer)
         {
-            m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
+            asioBuffer->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
         }
 
         LONGLONG playReadyPosition = {0};
-        if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecBufferReady())
+        if (asioReady)
         {
-            const ULONG period = m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod();
-            m_asioReadyPosition += m_audioIsochronousEngine->GetAsioBufferObject()->UpdateReadyPosition();
+            const ULONG period = asioBuffer->GetBufferPeriod();
+            m_asioReadyPosition += asioBuffer->UpdateReadyPosition();
 
-            if (m_audioIsochronousEngine->GetAsioBufferObject()->IsUserSpaceThreadOutputReady())
+            if (asioBuffer->IsUserSpaceThreadOutputReady())
             {
 
                 playReadyPosition = m_asioReadyPosition + (period * 2);
@@ -1944,7 +1946,7 @@ void StreamObject::MixingEngineThreadMain(
         // input for another tick delays duplex playback, especially after
         // short IN packets at a rate change. Keep ASIO's initial fill intact.
         const bool useCompletedInput = (streamStatus == c_ioSteady) && hasInputIsochronousInterface && hasOutputIsochronousInterface &&
-                                       (basePacketsPerIrp == basePacketsPerMs) && (asioInputPrimed || (m_audioIsochronousEngine->GetAsioBufferObject() == nullptr)) &&
+                                       (basePacketsPerIrp == basePacketsPerMs) && (asioInputPrimed || !asioReady) &&
                                        (inCompletedPacket * outputPacketsPerMs == outCompletedPacket * inputPacketsPerMs);
         DeterminePacket(inCompletedPacket, usbBusTimeDiff, basePacketsPerIrp, basePacketsPerMs, useCompletedInput);
 
@@ -1981,7 +1983,7 @@ void StreamObject::MixingEngineThreadMain(
                 deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::BufferOverrun, toULONG(underrun ? IsoDirection::Out : IsoDirection::In));
                 if (ringLoss == RingLoss::None)
                 {
-                    m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
+                    asioBuffer->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
                 }
                 ringLoss = RingLoss::Confirmed;
             }
@@ -2003,7 +2005,7 @@ void StreamObject::MixingEngineThreadMain(
                 missingInput.Bytes = (ULONG)min(inputCursor.MissingBytes, MAXULONG);
                 const ULONG frames = missingInput.Bytes / properties.InputProperty.BytesPerBlock;
                 missingInput.PeriodQpc = frames * (ULONGLONG)deviceContext->PerformanceCounterFrequency.QuadPart / properties.AudioProperty.SampleRate;
-                const LONGLONG ready = m_asioReadyPosition + m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod();
+                const LONGLONG ready = m_asioReadyPosition + asioBuffer->GetBufferPeriod();
                 inBuffersCount = PrepareExpiredPackets(true, inputCursor, m_inputAsioBufferedPosition, ready, inputPacketsPerIrp);
             }
             if (outputCursor.MissingBytes)
@@ -2025,7 +2027,7 @@ void StreamObject::MixingEngineThreadMain(
                 LONGLONG creditBytes = MAXULONG;
                 if (handleAsioBuffer)
                 {
-                    const LONGLONG asioRemainSamples = (m_asioReadyPosition + m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod()) - m_inputAsioBufferedPosition;
+                    const LONGLONG asioRemainSamples = (m_asioReadyPosition + asioBuffer->GetBufferPeriod()) - m_inputAsioBufferedPosition;
                     if (asioRemainSamples <= 0)
                     {
                         inLoopExitReason = PacketLoopReason::ExitLoopNoMoreAsioBuffers;
@@ -2069,8 +2071,7 @@ void StreamObject::MixingEngineThreadMain(
             {
                 const auto & latency = m_audioIsochronousEngine->GetUsbLatency();
                 const ULONG  offsets = latency.InputOffsetFrame + latency.OutputOffsetFrame;
-                const bool   hasAsioBuffers = m_audioIsochronousEngine->GetAsioBufferObject() != nullptr;
-                if (hasInputIsochronousInterface && !hasAsioBuffers)
+                if (hasInputIsochronousInterface && !asioReady)
                 {
                     const LONGLONG inputFrame = m_inputProcessedPacket << (inputInterval - 1);
                     const ULONG    framesPerIrp = outputPacketsPerIrp << (outputInterval - 1);
@@ -2078,7 +2079,7 @@ void StreamObject::MixingEngineThreadMain(
                 }
                 else
                 {
-                    startupTarget = offsets + (hasAsioBuffers ? 1 : 2) * outputPacketsPerIrp;
+                    startupTarget = offsets + (asioBuffer != nullptr ? 1 : 2) * outputPacketsPerIrp;
                 }
             }
 
@@ -2168,7 +2169,7 @@ void StreamObject::MixingEngineThreadMain(
                     outputCursor.PastOutputDeadline(m_outputProcessedPacket, outCompletedPacket, outputPacketsPerIrp, outputPacketUs, snapshot.OutputTimeUs, currentTimePCUs))
                 {
                     TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Estimated ASIO output underrun at sample %lld: next packet %lld, completed %lld, elapsed %llu us", m_outputAsioBufferedPosition, outputCursor.NextPacket(m_outputProcessedPacket), outCompletedPacket, currentTimePCUs - snapshot.OutputTimeUs);
-                    m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
+                    asioBuffer->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
                     ringLoss = RingLoss::Estimated;
                 }
                 if (!outputCursor.Offset)
@@ -2225,7 +2226,7 @@ void StreamObject::MixingEngineThreadMain(
                 }
                 if (handleAsioBuffer)
                 {
-                    m_audioIsochronousEngine->GetAsioBufferObject()->CopyToAsioFromInputData(
+                    asioBuffer->CopyToAsioFromInputData(
                         m_inputBuffers[bufIndex].Buffer + m_inputBuffers[bufIndex].Offset,
                         m_inputBuffers[bufIndex].Length,
                         m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock,
@@ -2281,7 +2282,7 @@ void StreamObject::MixingEngineThreadMain(
                 {
                     if (handleAsioBuffer)
                     {
-                        if (!NT_SUCCESS(m_audioIsochronousEngine->GetAsioBufferObject()->CopyFromAsioToOutputData(
+                        if (!NT_SUCCESS(asioBuffer->CopyFromAsioToOutputData(
                                 outBufferStart,
                                 transferSize,
                                 bytesPerBlock,
@@ -2316,9 +2317,9 @@ void StreamObject::MixingEngineThreadMain(
                 }
             }
         }
-        if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecBufferReady())
+        if (asioReady)
         {
-            if (m_audioIsochronousEngine->GetAsioBufferObject()->EvaluatePositionAndNotifyIfNeeded(currentTimePCUs, lastAsioNotifyPCUs, asioNotifyCount, prevAsioMeasuredPeriodUs, outputReadyDelayUs, curAsioMeasuredPeriodUs, hasInputIsochronousInterface, hasOutputIsochronousInterface))
+            if (asioBuffer->EvaluatePositionAndNotifyIfNeeded(currentTimePCUs, lastAsioNotifyPCUs, asioNotifyCount, prevAsioMeasuredPeriodUs, outputReadyDelayUs, curAsioMeasuredPeriodUs, hasInputIsochronousInterface, hasOutputIsochronousInterface))
             {
                 outputReadyDelayUs = 0;
                 prevAsioMeasuredPeriodUs = curAsioMeasuredPeriodUs;
