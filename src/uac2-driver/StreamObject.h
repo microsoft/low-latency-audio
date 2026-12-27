@@ -27,6 +27,8 @@ Environment:
 #define _STREAMOBJECT_H_
 
 #include "MixingEngineThread.h"
+#include "IsoCompletionQueue.h"
+#include "IsoPacketCursor.h"
 
 class AudioIsochronousEngine;
 
@@ -58,6 +60,7 @@ enum class PacketLoopReason
     ExitLoopAfterSafetyOffset,      // Exit the loop after processing a safety offset
     ExitLoopAtInSync,               // Exit the loop when synchronized with IN
     ExitLoopToPreventOutOverlap,    // Prevents OUT processing from going around once the buffer and reaching the currently processed position
+    ExitLoopPacketUnavailable,
 };
 
 typedef struct BUFFER_PROPERTY_
@@ -210,19 +213,24 @@ class StreamObject
     NTSTATUS
     CancelRequestAll();
 
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    void ResetIsoRequestCompletionTime();
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    bool QueueCompletion(
+        _In_ TransferObject * transferObject,
+        _In_ ULONGLONG        currentTimeUs,
+        _In_ ULONGLONG        qpcPosition
+    );
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
-    void CompleteRequest(
-        _In_ const IsoDirection direction,
-        _In_ const ULONGLONG    currentTimeUs,
-        _In_ const ULONGLONG    qpcPosition,
-        _Out_ ULONGLONG &       periodUs,
-        _Out_ ULONGLONG &       periodQPC
+    TransferObject * TakeCompletion(
+        _In_ IsoDirection direction,
+        _In_ ULONG        processed
     );
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    void ReportAudioLoss();
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
@@ -243,6 +251,7 @@ class StreamObject
         _In_ PURB        urb,
         _In_ const ULONG startFrame,
         _In_ const ULONG numPackets,
+        _In_ const ULONG maxTransferSize,
         _In_ const ULONG lockDelayCount,
         _In_ LONG *      asyncPacketsCount,
         _In_ LONG *      syncPacketsCount
@@ -273,9 +282,11 @@ class StreamObject
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
     void UpdateCompletedPacket(
-        _In_ bool  isInput,
-        _In_ ULONG index,
-        _In_ ULONG numberOfPackets
+        _In_ bool      isInput,
+        _In_ ULONG     index,
+        _In_ ULONG     numberOfPackets,
+        _In_ ULONG     expiredBytes,
+        _In_ ULONGLONG expiredInputQpc = 0
     );
 
     __drv_maxIRQL(DISPATCH_LEVEL)
@@ -324,6 +335,14 @@ class StreamObject
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
     bool IsIoSteady();
+
+    // Counts consecutive IN URBs that came back with no packets accessed. Returns true while
+    // there have been few enough in a row to treat them as lost and replace them.
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    bool TrackEmptyInputUrb(
+        _In_ bool empty
+    );
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
@@ -423,21 +442,21 @@ class StreamObject
         _In_ ULONG wakeupDiffPCUs
     );
 
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    void UpdateElapsedTimeUs(
-        _In_ ULONG wakeUpDiffPCUs
-    );
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    bool IsOverrideIgnoreEstimation();
+    struct CompletionSnapshot
+    {
+        ULONGLONG InputTimeUs;
+        ULONGLONG OutputTimeUs;
+        ULONGLONG ExpiredInputQpc;
+        LONGLONG  ExpiredInputBytes;
+        LONGLONG  ExpiredOutputBytes;
+    };
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     NONPAGED_CODE_SEG
     void GetCompletedPacket(
-        _Out_ LONGLONG & inCompletedPacket,
-        _Out_ LONGLONG & outCompletedPacket
+        _Out_ LONGLONG &               inCompletedPacket,
+        _Out_ LONGLONG &               outCompletedPacket,
+        _Out_opt_ CompletionSnapshot * snapshot = nullptr
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
@@ -453,28 +472,29 @@ class StreamObject
         _In_ const LONGLONG inCompletedPacket,
         _In_ const ULONG    usbBusTimeDiff,
         _In_ const ULONG    packetsPerIrp,
-        _In_ const ULONG    packetsPerMs
+        _In_ const ULONG    packetsPerMs,
+        _In_ bool           useCompletedInput = false
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
-    bool
-    CreateCompletedInputPacketList(
-        _Out_writes_bytes_(packetsPerIrp * numIrp * sizeof(BUFFER_PROPERTY)) PBUFFER_PROPERTY inputBuffers,
-        _In_ PBUFFER_PROPERTY                                                                 inputReminder,
-        _In_ const ULONG                                                                      packetsPerIrp,
-        _In_ const ULONG                                                                      numIrp
+    ULONG PrepareExpiredPackets(
+        _In_ bool                   input,
+        _Inout_ IsoPacketCursor &   cursor,
+        _Inout_ LONGLONG &          bufferedPosition,
+        _In_ LONGLONG               readyPosition,
+        _In_ ULONG                  packetsPerIrp
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
-    bool
-    CreateCompletedOutputPacketList(
-        _Out_writes_bytes_(packetsPerIrp * numIrp * sizeof(BUFFER_PROPERTY)) PBUFFER_PROPERTY outputBuffers,
-        _In_ PBUFFER_PROPERTY                                                                 outputReminder,
-        _In_ const ULONG                                                                      outputBuffersCount,
-        _In_ const ULONG                                                                      packetsPerIrp,
-        _In_ const ULONG                                                                      numIrp
+    _Success_(return)
+    bool GetPacketBuffer(
+        _In_ bool               input,
+        _Out_ BUFFER_PROPERTY & buffer,
+        _In_ ULONG              packetsPerIrp,
+        _In_ ULONG              offset = 0,
+        _In_ bool               matchGeneration = false
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
@@ -511,7 +531,11 @@ class StreamObject
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
-    ULONG CalculateDropoutThresholdTime();
+    ULONG CompletionWarningThresholdUs();
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    void CheckOutputLead(_In_ LONGLONG completed, _In_ LONGLONG next, _In_ ULONG outputInterval);
 
     static __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
@@ -561,12 +585,16 @@ class StreamObject
         _In_ PDEVICE_CONTEXT deviceContext
     );
 
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    void TrackCompletionProcessor();
+
     const PDEVICE_CONTEXT    m_deviceContext;
     AudioIsochronousEngine * m_audioIsochronousEngine{nullptr};
 
-    TransferObject *     m_inputTransferObject[UAC_MAX_IRP_NUMBER]{};
-    TransferObject *     m_outputTransferObject[UAC_MAX_IRP_NUMBER]{};
-    TransferObject *     m_transferObjectFeedback[UAC_MAX_IRP_NUMBER]{};
+    TransferObject *     m_inputTransferObject[UAC_MAX_QUEUED_IRP_NUMBER]{};
+    TransferObject *     m_outputTransferObject[UAC_MAX_QUEUED_IRP_NUMBER]{};
+    TransferObject *     m_transferObjectFeedback[UAC_MAX_QUEUED_IRP_NUMBER]{};
     MixingEngineThread * m_mixingEngineThread{nullptr};
 
     //
@@ -581,9 +609,12 @@ class StreamObject
     volatile LONG  m_overloadDetected{FALSE};
     bool           m_feedbackStable{false};
 
-    LONG m_recoverActive{0};
-    LONG m_requirePortReset{0};
-    LONG m_donePortReset{0};
+    // Processor index that the USB completions run on, once stable; -1 until then.
+    volatile LONG m_completionProcessor{-1};
+    LONG          m_completionProcessorCandidate{-1};
+    LONG          m_completionProcessorCount{0};
+
+    volatile LONG m_emptyInputUrbCount{0};
 
     LONG m_isTerminateStream{(LONG) false};
     LONG m_isMixingEngineThreadReady{(LONG) false};
@@ -603,7 +634,6 @@ class StreamObject
 
     LONGLONG m_feedbackPosition{0LL};
     ULONG    m_feedbackRemainder{0};
-    ULONG    m_lastFeedbackSize{0};
     ULONG    m_feedbackNextIsoFrame{0};
     ULONG    m_feedbackIsoFrameDelay{0};
 
@@ -628,14 +658,22 @@ class StreamObject
 
     WDFSPINLOCK m_packetSpinLock{nullptr};
 
+    using CompletionQueue = IsoCompletionQueue<UAC_MAX_QUEUED_IRP_NUMBER>;
+    CompletionQueue m_completions[toInt(IsoDirection::NumOfIsoDirection)]{};
+    volatile LONG   m_deferredCompletions{0};
+
     LONGLONG m_inputCompletedPacket{0LL};
     LONGLONG m_inputSyncPacket{0LL};
     LONGLONG m_inputEstimatedPacket{0LL};
     LONGLONG m_inputProcessedPacket{0LL};
 
     LONGLONG m_outputCompletedPacket{0LL};
-    LONGLONG m_outputSyncPacket{0LL};
     LONGLONG m_outputProcessedPacket{0LL};
+    LONGLONG m_lastLeadCheckPacket{0LL};
+    ULONG    m_lowestOutputLead{MAXULONG};
+
+    CompletionSnapshot m_completionSnapshot{};
+    UCHAR              m_gapPacket[UAC_DEFAULT_MAX_PACKET_SIZE]{};
 
     LONGLONG m_asioReadyPosition{0LL};
     LONGLONG m_threadWakeUpCount{0LL};
@@ -643,18 +681,6 @@ class StreamObject
 
     LONGLONG m_outputAsioBufferedPosition{0LL};
     LONGLONG m_inputAsioBufferedPosition{0LL};
-
-    typedef struct _ISO_REQUEST_COMPLETION_TIME
-    {
-        ULONGLONG LastTimeUs{0ULL};
-        ULONGLONG LastPeriodUs{0ULL};
-        ULONGLONG LastQPCPosition{0ULL};
-        ULONGLONG LastPeriodQPCPosition{0ULL};
-    } ISO_REQUEST_COMPLETION_TIME;
-
-    ISO_REQUEST_COMPLETION_TIME m_inputIsoRequestCompletionTime;
-    ISO_REQUEST_COMPLETION_TIME m_outputIsoRequestCompletionTime;
-    ISO_REQUEST_COMPLETION_TIME m_feedbackIsoRequestCompletionTime;
 
     ULONGLONG m_startPCUs{0ULL};
     ULONGLONG m_elapsedPCUs{0ULL};
@@ -664,9 +690,6 @@ class StreamObject
     ULONG m_usbBusTimeEstimated{0};
     ULONG m_usbBusTimePrev{0};
 
-    ULONG m_syncElapsedTimeUs{0};
-    ULONG m_asioElapsedTimeUs{0};
-
     ULONG m_dpcCompleteStatus{0};
     ULONG m_outCalculatedFactor{0};
 
@@ -674,9 +697,8 @@ class StreamObject
 
     ULONG m_inputLastProcessedIrpIndex{0};
     ULONG m_outputLastProcessedIrpIndex{0};
-    ULONG m_inputNextIrpIndex{0};
-    ULONG m_outputNextIrpIndex{0};
 
+    // IrpNumber x ClassicFramesPerIrp never exceeds UAC_MAX_IRP_NUMBER x UAC_MAX_CLASSIC_FRAMES_PER_IRP (see UpdateFramesPerIrp).
     BUFFER_PROPERTY m_inputBuffers[UAC_MAX_IRP_NUMBER * UAC_MAX_CLASSIC_FRAMES_PER_IRP * 8]{};
     BUFFER_PROPERTY m_outputBuffers[UAC_MAX_IRP_NUMBER * UAC_MAX_CLASSIC_FRAMES_PER_IRP * 8]{};
 

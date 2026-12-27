@@ -24,12 +24,15 @@ Environment:
 #ifndef _TRANSFEROBJECT_H_
 #define _TRANSFEROBJECT_H_
 
+#include "IsoPacketCursor.h"
+
 class RtPacketObject;
 class AudioIsochronousEngine;
 
 enum class RequestState
 {
     Idle,
+    Sending,
     InFlight,
     Cancelling
 };
@@ -69,6 +72,7 @@ class TransferObject
     NTSTATUS
     AttachDataBuffer(
         _In_ PUCHAR dataBuffer,
+        _In_ ULONG  dataBufferSize,
         _In_ ULONG  numIsoPackets,
         _In_ ULONG  isoPacketSize,
         _In_ ULONG  maxXferSize
@@ -96,6 +100,7 @@ class TransferObject
         _In_ ULONG                          startFrame,
         _In_ WDFUSBPIPE                     pipe,
         _In_ bool                           asap,
+        _In_ bool                           clearOutput,
         _In_ EVT_WDF_OBJECT_CONTEXT_CLEANUP requestContextCleanup
     );
 
@@ -128,17 +133,15 @@ class TransferObject
         _In_ PFN_WDF_REQUEST_COMPLETION_ROUTINE completionRoutine
     );
 
-    __drv_maxIRQL(PASSIVE_LEVEL)
+    __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
     NTSTATUS
     CancelRequest();
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
-    void CompleteRequest(
-        _In_ ULONGLONG completedTimeUs,
+    void SetCompletionTime(
         _In_ ULONGLONG qpcPosition,
-        _In_ ULONGLONG periodUs,
         _In_ ULONGLONG periodQPCPosition
     );
 
@@ -162,7 +165,22 @@ class TransferObject
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
-    void RecordIsoPacketLength();
+    IsoCaptureTime RecordIsoPacketLength();
+
+    const IsoCaptureTime & GetCaptureTime() const
+    {
+        return m_captureBuffers.MixerTime();
+    }
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    bool IsEmptyInputUrb();
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    ULONG ReplaceLostInputPackets(
+        _In_ bool replaceAll
+    );
 
     __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
@@ -208,7 +226,7 @@ class TransferObject
     LONG
     GetIndex();
 
-    __drv_maxIRQL(PASSIVE_LEVEL)
+    __drv_maxIRQL(DISPATCH_LEVEL)
     NONPAGED_CODE_SEG
     ULONG
     GetNumPackets();
@@ -223,21 +241,15 @@ class TransferObject
     ULONG GetTransferredBytesInThisIrp();
 
     __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    PUCHAR GetRecordedIsoPacketBuffer(
-        _In_ ULONG isoPacket
-    );
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    ULONG GetRecordedIsoPacketLength(
-        _In_ ULONG isoPacket
-    );
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    ULONG GetTotalProcessedBytesSoFar(
-        _In_ ULONG isoPacket
+    NONPAGED_CODE_SEG
+    _Success_(return)
+    bool GetRecordedIsoPacket(
+        _In_ ULONG      isoPacket,
+        _In_ LONGLONG   generation,
+        _In_ LONGLONG   mixerWake,
+        _Out_ PUCHAR &  buffer,
+        _Out_ ULONG &   length,
+        _Out_ ULONG &   processedBytes
     );
 
     __drv_maxIRQL(DISPATCH_LEVEL)
@@ -251,16 +263,6 @@ class TransferObject
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     ULONGLONG GetQPCPosition();
-
-    __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
-    ULONGLONG GetPeriodQPCPosition();
-
-    __drv_maxIRQL(DISPATCH_LEVEL)
-    NONPAGED_CODE_SEG
-    ULONGLONG CalculateEstimatedQPCPosition(
-        _In_ ULONG bytesCopiedUpToBoundary
-    );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
@@ -309,7 +311,8 @@ class TransferObject
     WDFMEMORY                m_urbMemory{nullptr};
     WDFREQUEST               m_request{nullptr};
     LONG                     m_requestState{toLONG(RequestState::Idle)};
-    PMDL                     m_dataBufferMdl{nullptr};
+    IsoCaptureBuffers        m_captureBuffers;
+    PMDL                     m_dataBufferMdls[IsoCaptureBuffers::Count]{};
     PUCHAR                   m_dataBuffer{nullptr};
     ULONG                    m_numIsoPackets{0}; // Number of IsoPackets in the URB
     ULONG                    m_isoPacketSize{0}; // Interval per Offset of IsoPacket within the URB, for input
@@ -323,15 +326,14 @@ class TransferObject
     LONG                     m_asyncPacketsCount{0};
     LONG                     m_syncPacketsCount{0};
     ULONG                    m_lockDelayCount{0};
+    LONGLONG                 m_packetGeneration{0};
     PUCHAR                   m_isoPacketBuffer[UAC_MAX_CLASSIC_FRAMES_PER_IRP * UAC_MAX_FRAMES_PER_MS]{0};
     ULONG                    m_isoPacketLength[UAC_MAX_CLASSIC_FRAMES_PER_IRP * UAC_MAX_FRAMES_PER_MS]{0};
     ULONG                    m_totalProcessedBytesSoFar[UAC_MAX_CLASSIC_FRAMES_PER_IRP * UAC_MAX_FRAMES_PER_MS]{0};
     WDFSPINLOCK              m_spinLock{nullptr};                // Lock order: m_spinLock -> DEVICE_CONTEXT::IsochronousRequestSpinLock. Never acquire in reverse.
     WDFSPINLOCK              m_releaseWorkItemSpinLock{nullptr}; // Protects WORK_ITEM_CONTEXT. Always acquired alone.
     WDFWORKITEM              m_releaseWorkItem{nullptr};
-    ULONGLONG                m_completedTimeUs{0ULL};            // Time when the URB was processed (microseconds)
     ULONGLONG                m_qpcPosition{0ULL};                // Time when the URB was processed (query performance counter value)
-    ULONGLONG                m_periodUs{0ULL};                   // Interval between the time the previous URB was processed and the time this URB was processed; 0 for the first URB (microseconds)
     ULONGLONG                m_periodQPCPosition{0ULL};          // Interval between the time the previous URB was processed and the time this URB was processed; 0 for the first URB (query performance counter value)
     LONG                     m_referenceCounter{0};
 };

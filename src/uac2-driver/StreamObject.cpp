@@ -54,6 +54,12 @@ StreamObject * StreamObject::Create(
 {
     PAGED_CODE();
 
+    // The transfer object arrays hold UAC_MAX_QUEUED_IRP_NUMBER IRPs.
+    if ((maxIrpNumber == 0) || (maxIrpNumber > UAC_MAX_QUEUED_IRP_NUMBER))
+    {
+        return nullptr;
+    }
+
     StreamObject * streamObject = new (POOL_FLAG_NON_PAGED, DRIVER_TAG) StreamObject(deviceContext, audioIsochronousEngine, ioStable, ioStreaming, ioSteady, maxIrpNumber);
 
     if ((streamObject != nullptr) && ((streamObject->m_positionSpinLock == nullptr) || (streamObject->m_packetSpinLock == nullptr)))
@@ -120,9 +126,11 @@ StreamObject::~StreamObject()
     //
     ASSERT(InterlockedCompareExchange(&m_pendingRequests, 0, 0) == ((m_pendingRequestsRundown == TRUE) ? 0 : 1));
 
-    TerminateMixingEngineThread();
+    // The thread is stopped before cancellation, but a completion can still
+    // signal its wake event until the last request has run down.
+    delete m_mixingEngineThread;
 
-    for (ULONG index = 0; index < UAC_MAX_IRP_NUMBER; index++)
+    for (ULONG index = 0; index < ARRAYSIZE(m_inputTransferObject); index++)
     {
         if (m_inputTransferObject[index] != nullptr)
         {
@@ -442,7 +450,7 @@ StreamObject::CancelRequestAll()
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    for (ULONG index = 0; index < UAC_MAX_IRP_NUMBER; index++)
+    for (ULONG index = 0; index < ARRAYSIZE(m_inputTransferObject); index++)
     {
         if (m_inputTransferObject[index] != nullptr)
         {
@@ -463,76 +471,94 @@ StreamObject::CancelRequestAll()
 }
 
 _Use_decl_annotations_
-PAGED_CODE_SEG
-void StreamObject::ResetIsoRequestCompletionTime()
-{
-    PAGED_CODE();
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
-
-    m_inputIsoRequestCompletionTime.LastTimeUs = 0ULL;
-    m_inputIsoRequestCompletionTime.LastPeriodUs = 0ULL;
-    m_outputIsoRequestCompletionTime.LastTimeUs = 0ULL;
-    m_outputIsoRequestCompletionTime.LastPeriodUs = 0ULL;
-    m_feedbackIsoRequestCompletionTime.LastTimeUs = 0ULL;
-    m_feedbackIsoRequestCompletionTime.LastPeriodUs = 0ULL;
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
-}
-
-// The first time a Complete Request is made, 0 is returned as the interval time.
-_Use_decl_annotations_
 NONPAGED_CODE_SEG
-void StreamObject::CompleteRequest(
-    const IsoDirection direction,
-    const ULONGLONG    currentTimeUs,
-    const ULONGLONG    qpcPosition,
-    ULONGLONG &        periodUs,
-    ULONGLONG &        periodQPCPosition
+bool StreamObject::QueueCompletion(
+    TransferObject * transferObject,
+    ULONGLONG        currentTimeUs,
+    ULONGLONG        qpcPosition
 )
 {
-    ISO_REQUEST_COMPLETION_TIME & isoRequestCompletionTime = (direction == IsoDirection::In) ? m_inputIsoRequestCompletionTime : (direction == IsoDirection::Out) ? m_outputIsoRequestCompletionTime
-                                                                                                                                                                  : m_feedbackIsoRequestCompletionTime;
-    ULONGLONG                     lastTimeUs = isoRequestCompletionTime.LastTimeUs;
-    ULONGLONG                     timeDiffUs = (LONGLONG)currentTimeUs - lastTimeUs;
-    ULONG                         thresholdUs = CalculateDropoutThresholdTime();
+    const IsoDirection direction = transferObject->GetDirection();
+    const ULONG        index = (ULONG)transferObject->GetIndex();
+    ASSERT(index < c_maxIrpNumber);
+    ASSERT(toULONG(direction) < ARRAYSIZE(m_completions));
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - currentTimeUs, qpcPosition, %s, %llu, %llu,", GetDirectionString(direction), currentTimeUs, qpcPosition);
+    WdfSpinLockAcquire(m_packetSpinLock);
+    TrackCompletionProcessor();
+    auto &      queue = m_completions[toInt(direction)];
+    const ULONG expected = queue.NextIndex();
+    const bool  drain = queue.Queue(index, {transferObject, currentTimeUs, qpcPosition});
+    WdfSpinLockRelease(m_packetSpinLock);
 
-    if ((lastTimeUs != 0) && (timeDiffUs > thresholdUs))
+    if (index != expected)
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Holding %s completion at index %u for index %u", GetDirectionString(direction), index, expected);
+    }
+    return drain;
+}
+
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
+TransferObject * StreamObject::TakeCompletion(
+    IsoDirection direction,
+    ULONG        processed
+)
+{
+    CompletionQueue::Completion completion{};
+    CompletionQueue::Interval   period{};
+    WdfSpinLockAcquire(m_packetSpinLock);
+    const auto result = m_completions[toInt(direction)].Take(c_maxIrpNumber, processed, completion, period);
+    WdfSpinLockRelease(m_packetSpinLock);
+    if (result != CompletionQueue::Result::Ready)
+    {
+        if (result == CompletionQueue::Result::Defer)
+        {
+            InterlockedOr(&m_deferredCompletions, 1L << toInt(direction));
+        }
+        return nullptr;
+    }
+
+    const ULONG thresholdUs = CompletionWarningThresholdUs();
+    if (period.TimeUs > thresholdUs)
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%s completion gap %llu us, threshold %u us", GetDirectionString(direction), period.TimeUs, thresholdUs);
+        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::CompletionGap, (ULONG)min(period.TimeUs, MAXULONG));
+    }
+    completion.Transfer->SetCompletionTime(completion.Qpc, period.Qpc);
+    return completion.Transfer;
+}
+
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
+void StreamObject::ReportAudioLoss()
+{
+    if (IsIoSteady())
     {
         InterlockedExchange(&m_overloadDetected, TRUE);
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "process transfer %s: dropout detected. Elapsed time after previous DPC: %llu us, threshold %uus.", GetDirectionString(direction), timeDiffUs, thresholdUs);
-        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedElapsedTime, (ULONG)(timeDiffUs - thresholdUs));
     }
-#ifdef BUFFER_THREAD_STATISTICS
-    if (streamObject->NumInDpcStats < YUA_DPC_STATISTICS_SIZE)
+}
+
+//
+// Publishes the processor that runs the USB completions once several completions in a row
+// have run on it, so that the mixing engine thread does not move back and forth when
+// completions are spread over several processors.
+//
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
+void StreamObject::TrackCompletionProcessor()
+{
+    const LONG c_stableCompletionCount = 8;
+    const LONG processor = (LONG)KeGetCurrentProcessorNumberEx(nullptr);
+
+    if (m_completionProcessorCandidate != processor)
     {
-        streamObject->InDpcStats[streamObject->NumInDpcStats].PerformanceCounterIn.QuadPart = currentPc.QuadPart * 1000000ULL / performanceFreq.QuadPart;
+        m_completionProcessorCandidate = processor;
+        m_completionProcessorCount = 1;
     }
-#endif
-
-    if (isoRequestCompletionTime.LastTimeUs == 0ULL)
+    else if ((m_completionProcessorCount < c_stableCompletionCount) && (++m_completionProcessorCount == c_stableCompletionCount))
     {
-        isoRequestCompletionTime.LastPeriodUs = 0ULL;
-        isoRequestCompletionTime.LastPeriodQPCPosition = 0ULL;
+        InterlockedExchange(&m_completionProcessor, processor);
     }
-    else
-    {
-        isoRequestCompletionTime.LastPeriodUs = currentTimeUs - isoRequestCompletionTime.LastTimeUs;
-        isoRequestCompletionTime.LastPeriodQPCPosition = qpcPosition - isoRequestCompletionTime.LastQPCPosition;
-    }
-    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - isoRequestCompletionTime.LastPeriodUs          = currentTimeUs - isoRequestCompletionTime.LastTimeUs,      %llu, %llu, %llu", isoRequestCompletionTime.LastPeriodUs, currentTimeUs, isoRequestCompletionTime.LastTimeUs);
-    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - isoRequestCompletionTime.LastPeriodQPCPosition = qpcPosition   - isoRequestCompletionTime.LastQPCPosition, %llu, %llu, %llu", isoRequestCompletionTime.LastPeriodQPCPosition, qpcPosition, isoRequestCompletionTime.LastQPCPosition);
-
-    isoRequestCompletionTime.LastTimeUs = currentTimeUs;
-    isoRequestCompletionTime.LastQPCPosition = qpcPosition;
-
-    periodUs = isoRequestCompletionTime.LastPeriodUs;
-    periodQPCPosition = isoRequestCompletionTime.LastPeriodQPCPosition;
-
-    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - isoRequestCompletionTime.LastTimeUs, isoRequestCompletionTime.LastQPCPosition, %llu, %llu", isoRequestCompletionTime.LastTimeUs, isoRequestCompletionTime.LastQPCPosition);
-    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - qpcPosition, periodUs, periodQPCPosition, %llu, %llu, %llu", qpcPosition, periodUs, periodQPCPosition);
 }
 
 _Use_decl_annotations_
@@ -585,6 +611,7 @@ StreamObject::CalculateTransferSizeAndSetURB(
     PURB        urb,
     const ULONG startFrame,
     const ULONG numPackets,
+    const ULONG maxTransferSize,
     const ULONG lockDelayCount,
     LONG *      asyncPacketsCount,
     LONG *      syncPacketsCount
@@ -597,7 +624,7 @@ StreamObject::CalculateTransferSizeAndSetURB(
     LONGLONG requiredSamples = 0;
 
     // Use only the contents of the previous IRP
-    ULONG irpIndex = (index == 0) ? m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1 : index - 1;
+    ULONG irpIndex = (index == 0) ? c_maxIrpNumber - 1 : index - 1;
 
     requiredSamples = 0;
 
@@ -663,7 +690,7 @@ StreamObject::CalculateTransferSizeAndSetURB(
             }
 
             ULONG packetSize = samples * m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;
-            if (transferSize + packetSize > m_audioIsochronousEngine->GetOutputInterfaceAndPipe().MaximumTransferSize)
+            if (transferSize + packetSize > maxTransferSize)
             {
                 packetSize = 0;
             }
@@ -734,9 +761,9 @@ StreamObject::CalculateTransferSizeAndSetURB(
             {
                 TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "Abnormal output packet size, %d samples, frame %u, iso packet %u.", samples, startFrame, i);
             }
-            if (transferSize + packetSize > m_audioIsochronousEngine->GetOutputInterfaceAndPipe().MaximumTransferSize)
+            if (transferSize + packetSize > maxTransferSize)
             {
-                TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "Transfer size exceeds limit, size %u bytes, limit %u bytes, frame %u, iso packet %u.", transferSize + packetSize, m_audioIsochronousEngine->GetOutputInterfaceAndPipe().MaximumTransferSize, startFrame, i);
+                TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "Transfer size exceeds limit, size %u bytes, limit %u bytes, frame %u, iso packet %u.", transferSize + packetSize, maxTransferSize, startFrame, i);
                 packetSize = 0;
             }
             urb->UrbIsochronousTransfer.IsoPacket[i].Offset = transferSize;
@@ -801,8 +828,6 @@ void StreamObject::TerminateMixingEngineThread()
     if (m_mixingEngineThread != nullptr)
     {
         m_mixingEngineThread->Terminate();
-        delete m_mixingEngineThread;
-        m_mixingEngineThread = nullptr;
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
@@ -831,7 +856,30 @@ NTSTATUS StreamObject::Wait()
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
     if (m_mixingEngineThread != nullptr)
     {
+        const LONG completionProcessor = InterlockedCompareExchange(&m_completionProcessor, -1, -1);
+        if (completionProcessor >= 0)
+        {
+            m_mixingEngineThread->MoveToProcessor((ULONG)completionProcessor);
+        }
         status = m_mixingEngineThread->Wait();
+        if ((m_deferredCompletions != 0) && (status == STATUS_WAIT_0 + toInt(MixingEngineWaitEventsNumber::TimerEvent)) &&
+            IsMixingEngineThreadReady() && !IsTerminateStream())
+        {
+            // Resume on a timer tick, not on our own completion wakeup. A pipe
+            // completing every send inline must not spin at mixer priority.
+            const LONG pending = InterlockedExchange(&m_deferredCompletions, 0);
+            for (int i = 0; i < toInt(IsoDirection::NumOfIsoDirection); ++i)
+            {
+                if (pending & (1L << i))
+                {
+                    NTSTATUS drainStatus = m_audioIsochronousEngine->DrainIsoCompletions(this, static_cast<IsoDirection>(i));
+                    if (!NT_SUCCESS(drainStatus))
+                    {
+                        return drainStatus;
+                    }
+                }
+            }
+        }
     }
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit %!STATUS!", status);
     return status;
@@ -908,6 +956,7 @@ void StreamObject::ResetAsioPositions()
 {
     PAGED_CODE();
 
+    InterlockedExchange(&m_overloadDetected, FALSE);
     m_asioReadyPosition = 0LL;
     m_outputAsioBufferedPosition = 0LL;
     m_inputAsioBufferedPosition = 0LL;
@@ -924,9 +973,7 @@ void StreamObject::SaveStartPCUs()
     m_startPCUs = USBAudioAcxDriverStreamGetCurrentTimeUs(m_deviceContext, &currentTimePC);
     m_elapsedPCUs = 0ULL;
     m_wakeUpDiffPCUs = 0ULL;
-    m_lastWakePCUs = 0ULL;
-    m_syncElapsedTimeUs = 0;
-    m_asioElapsedTimeUs = 0;
+    m_lastWakePCUs = m_startPCUs;
 }
 
 _Use_decl_annotations_
@@ -935,9 +982,9 @@ void StreamObject::SaveWakeUpTimePCUs(ULONGLONG currentTimePCUs)
 {
     PAGED_CODE();
 
-    m_elapsedPCUs = currentTimePCUs - m_startPCUs;
-    m_wakeUpDiffPCUs = currentTimePCUs - m_lastWakePCUs;
-    m_lastWakePCUs = currentTimePCUs;
+    m_wakeUpDiffPCUs = (currentTimePCUs > m_lastWakePCUs) ? currentTimePCUs - m_lastWakePCUs : 0;
+    m_lastWakePCUs += m_wakeUpDiffPCUs;
+    m_elapsedPCUs = m_lastWakePCUs - m_startPCUs;
     // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - current time %llu us, elapsed %llu us, wakeup diff %llu us, last wakeup %llu us", currentTimePCUs, m_elapsedPCUs, m_wakeUpDiffPCUs, m_lastWakePCUs);
 }
 
@@ -990,8 +1037,8 @@ StreamObject::EstimateUSBBusTime(
     {
         // When an abnormal value is detected in BusTime,the elapsed time is estimated from Performance Counter.
         usbBusTimeDiff = (wakeupDiffPCUs + 500) / 1000;
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "USB bus time error, current %x prev %x, assuming Tdiff %u", usbBusTimeCurrent, m_usbBusTimePrev, usbBusTimeDiff);
-        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::IllegalBusTime, 0);
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Estimating USB bus time from QPC, current %x prev %x, estimated difference %u", usbBusTimeCurrent, m_usbBusTimePrev, usbBusTimeDiff);
+        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::BusTimeEstimate, usbBusTimeDiff);
         m_usbBusTimeEstimated = m_usbBusTimePrev + usbBusTimeDiff;
     }
     else
@@ -1005,42 +1052,20 @@ StreamObject::EstimateUSBBusTime(
 }
 
 _Use_decl_annotations_
-PAGED_CODE_SEG
-void StreamObject::UpdateElapsedTimeUs(ULONG wakeUpDiffPCUs)
-{
-    PAGED_CODE();
-
-    m_syncElapsedTimeUs += wakeUpDiffPCUs;
-    m_asioElapsedTimeUs += wakeUpDiffPCUs;
-}
-
-_Use_decl_annotations_
-PAGED_CODE_SEG
-bool StreamObject::IsOverrideIgnoreEstimation()
-{
-    bool overrideIgnoreEstimation = false;
-
-    PAGED_CODE();
-
-    ASSERT(m_mixingEngineThread != nullptr);
-
-    // if(m_audioIsochronousEngine->GetAsioBufferObject() != nullptr && (m_mixingEngineThread->GetCurrentTimerResolution * 2) > (m_audioIsochronousEngine->GetAsioBufferObject().BufferPeriod * 10000000 / m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleRate)){
-    // 	overrideIgnoreEstimation = true;
-    // }
-
-    return overrideIgnoreEstimation;
-}
-
-_Use_decl_annotations_
 NONPAGED_CODE_SEG
 void StreamObject::GetCompletedPacket(
-    LONGLONG & inCompletedPacket,
-    LONGLONG & outCompletedPacket
+    LONGLONG &           inCompletedPacket,
+    LONGLONG &           outCompletedPacket,
+    CompletionSnapshot * snapshot
 )
 {
     WdfSpinLockAcquire(m_packetSpinLock);
     inCompletedPacket = m_inputCompletedPacket;
     outCompletedPacket = m_outputCompletedPacket;
+    if (snapshot != nullptr)
+    {
+        *snapshot = m_completionSnapshot;
+    }
     WdfSpinLockRelease(m_packetSpinLock);
 }
 
@@ -1066,9 +1091,11 @@ void StreamObject::GetCompletedPacket(
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
 void StreamObject::UpdateCompletedPacket(
-    bool  isInput,
-    ULONG index,
-    ULONG numberOfPackets
+    bool      isInput,
+    ULONG     index,
+    ULONG     numberOfPackets,
+    ULONG     expiredBytes,
+    ULONGLONG expiredInputQpc
 )
 {
     ULONG currentPacketNumber = 0;
@@ -1078,13 +1105,18 @@ void StreamObject::UpdateCompletedPacket(
     WdfSpinLockAcquire(m_packetSpinLock);
     if (isInput)
     {
-        currentPacketNumber = (ULONG)((m_inputCompletedPacket / numberOfPackets) % m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber);
+        currentPacketNumber = (ULONG)((m_inputCompletedPacket / numberOfPackets) % c_maxIrpNumber);
         m_inputCompletedPacket += numberOfPackets;
+        m_completionSnapshot.InputTimeUs = m_completions[toInt(IsoDirection::In)].LastTimeUs();
+        m_completionSnapshot.ExpiredInputQpc = expiredInputQpc;
+        m_completionSnapshot.ExpiredInputBytes += expiredBytes;
     }
     else
     {
-        currentPacketNumber = (ULONG)((m_outputCompletedPacket / numberOfPackets) % m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber);
+        currentPacketNumber = (ULONG)((m_outputCompletedPacket / numberOfPackets) % c_maxIrpNumber);
         m_outputCompletedPacket += numberOfPackets;
+        m_completionSnapshot.OutputTimeUs = m_completions[toInt(IsoDirection::Out)].LastTimeUs();
+        m_completionSnapshot.ExpiredOutputBytes += expiredBytes;
         if (!m_audioIsochronousEngine->HasInputIsochronousInterface())
         {
             m_inputCompletedPacket = m_outputCompletedPacket;
@@ -1094,8 +1126,7 @@ void StreamObject::UpdateCompletedPacket(
 
     if (currentPacketNumber != index)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "IN current packet number %u does not match transfer index %u", currentPacketNumber, index);
-        InterlockedIncrement(&m_requirePortReset);
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%s current packet number %u does not match transfer index %u", isInput ? "IN" : "OUT", currentPacketNumber, index);
     }
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
 }
@@ -1106,16 +1137,18 @@ void StreamObject::DeterminePacket(
     const LONGLONG inCompletedPacket,
     const ULONG    usbBusTimeDiff,
     const ULONG    packetsPerIrp,
-    const ULONG    packetsPerMs
+    const ULONG    packetsPerMs,
+    bool           useCompletedInput
 )
 {
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry, %llu, %u, %u, %u", inCompletedPacket, usbBusTimeDiff, packetsPerIrp, packetsPerMs);
 
-    if (IsOverrideIgnoreEstimation())
+    if (useCompletedInput)
     {
-        // Ignore callback time calculations entirely and process all INs as soon as they are recognized
-        m_inputSyncPacket = m_inputEstimatedPacket = inCompletedPacket;
+        const LONGLONG position = m_inputProcessedPacket + m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame;
+        m_inputSyncPacket = inCompletedPacket;
+        m_inputEstimatedPacket = IsoPacketCursor::DuplexInputTarget(inCompletedPacket, position, packetsPerIrp, c_maxIrpNumber);
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " -  In sync packet %llu, estimated packet %llu, completed packet %llu", m_inputSyncPacket, m_inputEstimatedPacket, inCompletedPacket);
     }
     else if (m_inputSyncPacket == inCompletedPacket)
@@ -1151,111 +1184,96 @@ void StreamObject::DeterminePacket(
 
 _Use_decl_annotations_
 PAGED_CODE_SEG
-bool StreamObject::CreateCompletedInputPacketList(
-    PBUFFER_PROPERTY inputBuffers,
-    PBUFFER_PROPERTY inputRemainder,
-    const ULONG      packetsPerIrp,
-    const ULONG      numIrp
+ULONG StreamObject::PrepareExpiredPackets(
+    bool              input,
+    IsoPacketCursor & cursor,
+    LONGLONG &        bufferedPosition,
+    LONGLONG          readyPosition,
+    ULONG             packetsPerIrp
 )
 {
-    bool  inProcessRemainder = false;
-    ULONG evaluatedPacketsCount = 0;
-    ULONG obtainedBuffersCount = 0;
-
     PAGED_CODE();
-    // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    // >>comment-001<<
-    for (ULONG i = 0; i < (packetsPerIrp * numIrp); ++i)
+    // Use the normal ASIO and ACX copy paths for the missed span, but not
+    // the recycled USB buffers. Capture runs before playback on this thread.
+    const auto & properties = m_audioIsochronousEngine->GetAudioStreamPropertySet();
+    const auto & format = input ? properties.InputProperty : properties.OutputProperty;
+    const ULONG  bytesPerFrame = format.BytesPerBlock;
+    const ULONG  period = m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod();
+    const ULONG  maxFrames = min(min(period, format.SamplesPerPacket + 1), (ULONG)sizeof(m_gapPacket) / bytesPerFrame);
+    if (maxFrames == 0)
     {
-        // Count packets that have completed isochronous IN processing and create a list
-
-        // If inputRemainder->Buffer is not nullptr, it is assumed that there is valid remainder in inputRemainder and it is assigned to InBuffer[0].
-        if ((inputRemainder->Buffer != nullptr) && (i == 0))
-        {
-            inputBuffers[i] = *inputRemainder;
-            inProcessRemainder = true;
-            // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - in process remainder true, transfer object %p", inputBuffers[i].TransferObject);
-        }
-        else
-        {
-            ULONG            irp = (ULONG)(((m_inputProcessedPacket + evaluatedPacketsCount) / packetsPerIrp) % numIrp);
-            ULONG            packet = (ULONG)((m_inputProcessedPacket + evaluatedPacketsCount) % packetsPerIrp);
-            TransferObject * transferObject = m_inputTransferObject[irp];
-            // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - irp %u, transfer object %p", irp, transferObject);
-            if (transferObject != nullptr)
-            {
-                inputBuffers[i].Buffer = transferObject->GetRecordedIsoPacketBuffer(packet);
-                inputBuffers[i].Length = transferObject->GetRecordedIsoPacketLength(packet);
-                inputBuffers[i].TotalProcessedBytesSoFar = transferObject->GetTotalProcessedBytesSoFar(packet);
-                inputBuffers[i].Offset = 0;
-                inputBuffers[i].Irp = irp;
-                inputBuffers[i].Packet = packet;
-                inputBuffers[i].TransferObject = transferObject;
-                if (inputBuffers[i].Length != 0)
-                {
-                    obtainedBuffersCount++;
-                }
-            }
-
-            ++evaluatedPacketsCount;
-        }
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Cannot recover missed audio: %u bytes per frame, period %u", bytesPerFrame, period);
+        SetTerminateStream();
+        return 0;
     }
+    const ULONG  limit = (input ? c_maxIrpNumber : c_maxIrpNumber - 1) * packetsPerIrp;
+    const auto   processed = input ? m_inputProcessedPacket : m_outputProcessedPacket;
+    const ULONG  index = (ULONG)((processed / packetsPerIrp - 1) % c_maxIrpNumber);
+    auto *       buffers = input ? m_inputBuffers : m_outputBuffers;
+    ULONG        count = 0;
+    ULONG        inputBytes = 0;
 
-    // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - evaluatedPacketsCount, obtainedBuffersCount, %u, %u", evaluatedPacketsCount, obtainedBuffersCount);
-    // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, %u %u", evaluatedPacketsCount, obtainedBuffersCount);
-
-    return inProcessRemainder;
+    if (input)
+    {
+        RtlZeroMemory(m_gapPacket, sizeof(m_gapPacket));
+    }
+    while (count < limit)
+    {
+        const ULONG bytes = cursor.TakeMissing(readyPosition - bufferedPosition, bytesPerFrame, maxFrames);
+        if (bytes == 0)
+        {
+            break;
+        }
+        auto & buffer = buffers[count++];
+        buffer = {};
+        buffer.Irp = index;
+        buffer.TransferObject = input ? nullptr : m_outputTransferObject[index];
+        if (input)
+        {
+            buffer.TotalProcessedBytesSoFar = inputBytes;
+            inputBytes += bytes;
+        }
+        buffer.Buffer = m_gapPacket;
+        buffer.Length = bytes;
+        bufferedPosition += bytes / bytesPerFrame;
+    }
+    return count;
 }
 
 _Use_decl_annotations_
 PAGED_CODE_SEG
-bool StreamObject::CreateCompletedOutputPacketList(
-    PBUFFER_PROPERTY outputBuffers,
-    PBUFFER_PROPERTY outputRemainder,
-    const ULONG      outputBuffersCount,
-    const ULONG      packetsPerIrp,
-    const ULONG      numIrp
+bool StreamObject::GetPacketBuffer(
+    bool              input,
+    BUFFER_PROPERTY & buffer,
+    ULONG             packetsPerIrp,
+    ULONG             offset,
+    bool              matchGeneration
 )
 {
-    bool outProcessRemainder = false;
-
     PAGED_CODE();
-    // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    if (outputBuffersCount < (packetsPerIrp * numIrp))
+    const LONGLONG packet = (input ? m_inputProcessedPacket : m_outputProcessedPacket) - (offset ? 1 : 0);
+    const LONGLONG transfer = packet / packetsPerIrp;
+    const LONGLONG generation = matchGeneration ? transfer / c_maxIrpNumber + 1 : 0;
+    buffer.Irp = (ULONG)(transfer % c_maxIrpNumber);
+    buffer.Packet = (ULONG)(packet % packetsPerIrp);
+    buffer.PacketId = (ULONG)packet;
+    buffer.TransferObject = input ? m_inputTransferObject[buffer.Irp] : m_outputTransferObject[buffer.Irp];
+    if ((buffer.TransferObject == nullptr) || !buffer.TransferObject->GetRecordedIsoPacket(buffer.Packet, generation, m_threadWakeUpCount, buffer.Buffer, buffer.Length, buffer.TotalProcessedBytesSoFar))
     {
-        outputBuffers[outputBuffersCount] = *outputRemainder;
-
-        if (outputBuffers[outputBuffersCount].Buffer != nullptr)
-        {
-            outProcessRemainder = true;
-        }
-        else
-        {
-            ULONG            irp = (ULONG)((m_outputProcessedPacket / packetsPerIrp) % numIrp);
-            ULONG            packet = (ULONG)(m_outputProcessedPacket % packetsPerIrp);
-            TransferObject * transferObject = m_outputTransferObject[irp];
-            // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - irp %u, transfer object %p, index %d", irp, transferObject, (transferObject != nullptr)? transferObject->GetIndex(): -1);
-            if (transferObject != nullptr)
-            {
-                outputBuffers[outputBuffersCount].Buffer = transferObject->GetRecordedIsoPacketBuffer(packet);
-                outputBuffers[outputBuffersCount].Length = transferObject->GetRecordedIsoPacketLength(packet);
-                outputBuffers[outputBuffersCount].TotalProcessedBytesSoFar = transferObject->GetTotalProcessedBytesSoFar(packet);
-                outputBuffers[outputBuffersCount].Offset = 0;
-                outputBuffers[outputBuffersCount].Irp = irp;
-                outputBuffers[outputBuffersCount].Packet = packet;
-                outputBuffers[outputBuffersCount].TransferObject = transferObject;
-                // if (transferObject->MarkForAsio[packet] == 0 && handleAsioBuffer)
-                // {
-                // 	transferObject->MarkForAsio[packet] = 1;
-                // }
-            }
-        }
+        // Refresh the completion counts on the next wake before consuming this slot.
+        return false;
     }
-    // TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
-
-    return outProcessRemainder;
+    if (offset > buffer.Length)
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Packet %lld offset %u exceeds length %u", packet, offset, buffer.Length);
+        return false;
+    }
+    buffer.Offset = offset;
+    buffer.Length -= offset;
+    buffer.TotalProcessedBytesSoFar += offset;
+    return true;
 }
 
 _Use_decl_annotations_
@@ -1422,32 +1440,22 @@ ULONG StreamObject::UpdatePositionsFeedback(
     ULONG            validFeedback
 )
 {
-    feedbackSum <<= (m_audioIsochronousEngine->GetAudioStreamPropertySet().FeedbackProperty.FeedbackInterval - 1);
-    feedbackSum += m_feedbackRemainder;
-    m_feedbackRemainder = 0;
-
-    if (validFeedback != 0)
+    if (validFeedback == 0)
     {
-        if ((m_deviceContext->IsDeviceSuperSpeed && m_deviceContext->SuperSpeedCompatible) || (m_deviceContext->IsDeviceHighSpeed))
-        {
-            // For high-speed endpoints, the value is treated as a fixed-point number in 16.16 format.
-            m_lastFeedbackSize = feedbackSum / 0x10000;
-            m_feedbackRemainder = feedbackSum % 0x10000;
-        }
-        else
-        {
-            // For full-speed endpoints, the value is treated as a fixed-point number in 10.14 format.
-            m_lastFeedbackSize = feedbackSum / 0x4000;
-            m_feedbackRemainder = feedbackSum % 0x4000;
-        }
-
-        {
-            m_feedbackPosition += m_lastFeedbackSize;
-            transferObject->SetFeedbackSamples(m_lastFeedbackSize);
-        }
+        // Fall back to the calculated OUT size without losing the fractional sample.
+        transferObject->SetFeedbackSamples(0);
+        return 0;
     }
 
-    return m_lastFeedbackSize;
+    feedbackSum <<= (m_audioIsochronousEngine->GetAudioStreamPropertySet().FeedbackProperty.FeedbackInterval - 1);
+    feedbackSum += m_feedbackRemainder;
+    const bool highSpeed = (m_deviceContext->IsDeviceSuperSpeed && m_deviceContext->SuperSpeedCompatible) || m_deviceContext->IsDeviceHighSpeed;
+    const ULONG scale = highSpeed ? 0x10000 : 0x4000; // 16.16 at high speed, 10.14 at full speed
+    const ULONG samples = feedbackSum / scale;
+    m_feedbackRemainder = feedbackSum % scale;
+    m_feedbackPosition += samples;
+    transferObject->SetFeedbackSamples(samples);
+    return samples;
 }
 
 _Use_decl_annotations_
@@ -1516,6 +1524,30 @@ bool StreamObject::IsIoSteady()
 
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
+bool StreamObject::TrackEmptyInputUrb(
+    bool empty
+)
+{
+    // A late completion has been seen to leave one URB unaccessed; a device that stops sending
+    // leaves every URB empty, and is not padded with silence for more than this many URBs.
+    const LONG c_maxReplacedEmptyInputUrbs = 2;
+
+    if (!empty)
+    {
+        InterlockedExchange(&m_emptyInputUrbCount, 0);
+        return false;
+    }
+
+    if (m_emptyInputUrbCount > c_maxReplacedEmptyInputUrbs)
+    {
+        return false;
+    }
+
+    return InterlockedIncrement(&m_emptyInputUrbCount) <= c_maxReplacedEmptyInputUrbs;
+}
+
+_Use_decl_annotations_
+NONPAGED_CODE_SEG
 void StreamObject::SetFeedbackStale(
     const ULONG startFrame,
     const ULONG feedbackValue
@@ -1578,10 +1610,38 @@ void StreamObject::SetMixingEngineThreadReady()
 
 _Use_decl_annotations_
 NONPAGED_CODE_SEG
-ULONG StreamObject::CalculateDropoutThresholdTime()
+ULONG StreamObject::CompletionWarningThresholdUs()
 {
     // 2 * 1000 microseconds, margin of 500 microseconds.
     return (ULONG)((m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * 2 * 1000) - 500);
+}
+
+_Use_decl_annotations_
+PAGED_CODE_SEG
+void StreamObject::CheckOutputLead(LONGLONG completed, LONGLONG next, ULONG outputInterval)
+{
+    PAGED_CODE();
+
+    if ((c_maxIrpNumber <= 2) || (completed == m_lastLeadCheckPacket))
+    {
+        return;
+    }
+    m_lastLeadCheckPacket = completed;
+
+    // Measure fully written OUT packets before the mixer refills the ring.
+    // One transfer just completed and the overlap guard reserves another.
+    const ULONG    framesPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * m_deviceContext->FramesPerMs;
+    const ULONG    minimum = min(m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame, (c_maxIrpNumber - 2) * framesPerIrp);
+    const LONGLONG lead = (next > completed) ? (next - completed) << (outputInterval - 1) : 0;
+    if (lead < minimum)
+    {
+        m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::LowOutputLead, minimum - (ULONG)lead);
+        if (lead < m_lowestOutputLead)
+        {
+            m_lowestOutputLead = (ULONG)lead;
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Low output lead %lld, minimum %u USB frames (%u per ms), OUT completed %lld, next %lld", lead, minimum, m_deviceContext->FramesPerMs, completed, next);
+        }
+    }
 }
 
 _Use_decl_annotations_
@@ -1621,6 +1681,9 @@ void StreamObject::ReportPacketLoopReason(
         break;
     case PacketLoopReason::ExitLoopToPreventOutOverlap:
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%s: ExitLoopToPreventOutOverlap", label);
+        break;
+    case PacketLoopReason::ExitLoopPacketUnavailable:
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%s: ExitLoopPacketUnavailable", label);
         break;
     default:
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%s: packetLoopReason is illegal.", label);
@@ -1700,32 +1763,40 @@ void StreamObject::MixingEngineThreadMain(
     PDEVICE_CONTEXT deviceContext
 )
 {
+    enum class RingLoss
+    {
+        None,
+        Estimated,
+        Confirmed
+    };
+
     ULONGLONG       currentTimePCUs = 0ULL;
     ULONGLONG       currentTimePC = 0ULL;
+    const bool      hasInputIsochronousInterface = m_audioIsochronousEngine->HasInputIsochronousInterface();
+    const bool      hasOutputIsochronousInterface = m_audioIsochronousEngine->HasOutputIsochronousInterface();
     const ULONG     inputInterval = m_audioIsochronousEngine->GetInputInterfaceAndPipe().PipeInfo.Interval;
     const ULONG     outputInterval = m_audioIsochronousEngine->GetOutputInterfaceAndPipe().PipeInfo.Interval;
-    const ULONG     inputPacketsPerMs = m_deviceContext->FramesPerMs >> (inputInterval - 1);
-    const ULONG     outputPacketsPerMs = m_deviceContext->FramesPerMs >> (outputInterval - 1);
+    const ULONG     inputPacketsPerMs = hasInputIsochronousInterface ? m_deviceContext->FramesPerMs >> (inputInterval - 1) : 0;
+    const ULONG     outputPacketsPerMs = hasOutputIsochronousInterface ? m_deviceContext->FramesPerMs >> (outputInterval - 1) : 0;
+    const ULONG     outputPacketUs = outputPacketsPerMs ? 1000 / outputPacketsPerMs : 0;
     const ULONG     inputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * inputPacketsPerMs;
     const ULONG     outputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * outputPacketsPerMs;
-    const ULONG     numIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber;
+    const ULONG     numIrp = c_maxIrpNumber;
     bool            safetyOffsetApplied = false;
-    BUFFER_PROPERTY inRemainder{};
-    BUFFER_PROPERTY outRemainder{};
+    IsoPacketCursor inputCursor{};
+    IsoPacketCursor outputCursor{};
+    RingLoss        ringLoss = RingLoss::None;
     ULONGLONG       lastAsioNotifyPCUs = 0ULL;
+    ULONGLONG       lastWarnedCompletionUs = 0;
     ULONGLONG       lastInProcessedPCUs = 0ULL;
     LONG            curAsioMeasuredPeriodUs = 0;
     LONG            prevAsioMeasuredPeriodUs = 0;
     bool            outputReadyInThisPeriod = false;
-    bool            outputReadyInPrevPeriod = true;
-    LONG            curClientProcessingTimeUs = 0;
-    LONG            prevClientProcessingTimeUs = 0;
+    LONG            outputReadyDelayUs = 0;
     LARGE_INTEGER   timerExpired = {0};
     LONGLONG        inBuffersTotalCount = 0ULL;
     LONGLONG        outBuffersTotalCount = 0ULL;
     LONGLONG        asioNotifyCount = 0LL;
-    const bool      hasInputIsochronousInterface = m_audioIsochronousEngine->HasInputIsochronousInterface();
-    const bool      hasOutputIsochronousInterface = m_audioIsochronousEngine->HasOutputIsochronousInterface();
     const ULONG     basePacketsPerIrp = hasInputIsochronousInterface ? inputPacketsPerIrp : outputPacketsPerIrp;
     const ULONG     basePacketsPerMs = hasInputIsochronousInterface ? inputPacketsPerMs : outputPacketsPerMs;
 
@@ -1791,44 +1862,6 @@ void StreamObject::MixingEngineThreadMain(
 
         ULONG pcDiffUs = static_cast<ULONG>(GetWakeUpDiffPCUs());
 
-        LONG inElapsedTimeAfterDpc = 0;
-
-        if (hasInputIsochronousInterface)
-        {
-            inElapsedTimeAfterDpc = (LONG)((LONGLONG)currentTimePCUs - m_inputIsoRequestCompletionTime.LastTimeUs);
-        }
-        else
-        {
-            inElapsedTimeAfterDpc = (LONG)((LONGLONG)currentTimePCUs - m_outputIsoRequestCompletionTime.LastTimeUs);
-        }
-
-        m_audioIsochronousEngine->AcquireAsioWaitLock();
-        if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecBufferReady() && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecHeaderRegistered() && (asioNotifyCount > 1))
-        {
-            ULONG thresholdUs = CalculateDropoutThresholdTime();
-            if (inElapsedTimeAfterDpc > (LONG)thresholdUs)
-            {
-#ifdef BUFFER_THREAD_STATISTICS
-                TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%03u.%02u: mixing engine thread: dropout detected. Long elapsed time after IN DPC, cur %dus, threshold %uus, stats %u.", (LONG)(m_elapsedPCUs / 60000000), (LONG)(m_elapsedPCUs / 1000000 % 60), inElapsedTimeAfterDpc, thresholdUs, StreamObject->NumStats);
-#else
-                TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%03u.%02u: mixing engine thread: dropout detected. Long elapsed time after IN DPC, cur %dus, threshold %uus.", (LONG)(m_elapsedPCUs / 60000000), (LONG)(m_elapsedPCUs / 1000000 % 60), inElapsedTimeAfterDpc, thresholdUs);
-#endif
-                m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
-                m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedInDPC, (ULONG)(inElapsedTimeAfterDpc - thresholdUs));
-            }
-        }
-
-        //
-        // Reflect the overload detected in CompleteRequest() (DISPATCH_LEVEL).
-        //
-        const bool overloadDetectedInDpc = (InterlockedExchange(&m_overloadDetected, FALSE) != FALSE);
-
-        if (overloadDetectedInDpc && (m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecHeaderRegistered())
-        {
-            m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
-        }
-
-        m_audioIsochronousEngine->ReleaseAsioWaitLock();
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control
         ULONG usbBusTimeCurrent = GetCurrentFrame(deviceContext);
@@ -1836,68 +1869,151 @@ void StreamObject::MixingEngineThreadMain(
         // Guess USB bus time so that you can respond even if the obtained USB bus time is an abnormal value.
         ULONG usbBusTimeDiff = EstimateUSBBusTime(usbBusTimeCurrent, pcDiffUs);
 
-        UpdateElapsedTimeUs(pcDiffUs);
-
         LONGLONG inCompletedPacket = 0LL;  // IN Number of packets that have been transferred isochronous
         LONGLONG outCompletedPacket = 0LL; // OUT Number of packets that have been transferred isochronous
-        GetCompletedPacket(inCompletedPacket, outCompletedPacket);
-        // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - in completed packet, out completed packet %llu, %lld", inCompletedPacket, outCompletedPacket);
+        // Keep the same ASIO session from packet selection through the copies and notification.
         m_audioIsochronousEngine->AcquireAsioWaitLock();
-        bool handleAsioBuffer = ((streamStatus == c_ioSteady) && (m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecBufferReady() && (m_recoverActive == 0) && (m_outputRequireZeroFill == 0) && !IsFirstWakeUp());
+        CompletionSnapshot snapshot{};
+        GetCompletedPacket(inCompletedPacket, outCompletedPacket, &snapshot);
+        if ((streamStatus == c_ioSteady) && safetyOffsetApplied && hasInputIsochronousInterface && hasOutputIsochronousInterface)
+        {
+            CheckOutputLead(outCompletedPacket, outputCursor.NextPacket(m_outputProcessedPacket), outputInterval);
+        }
+        const ULONGLONG lastCompletionUs = hasInputIsochronousInterface ? snapshot.InputTimeUs : snapshot.OutputTimeUs;
+        if ((streamStatus == c_ioSteady) && lastCompletionUs && (lastCompletionUs != lastWarnedCompletionUs) &&
+            (currentTimePCUs > lastCompletionUs) && (currentTimePCUs - lastCompletionUs > CompletionWarningThresholdUs()))
+        {
+            lastWarnedCompletionUs = lastCompletionUs;
+            const ULONGLONG elapsed = currentTimePCUs - lastCompletionUs;
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Mixer time since %s completion %llu us", hasInputIsochronousInterface ? "IN" : "OUT", elapsed);
+            m_deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::MixerWait, (ULONG)min(elapsed, MAXULONG));
+        }
 
-        if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsInitialized())
+        // A stopped host can keep its buffers. Only a running host paces duplex audio.
+        auto * const asioBuffer = m_audioIsochronousEngine->GetAsioBufferObject();
+        const bool   asioReady = (asioBuffer != nullptr) && asioBuffer->IsRecBufferReady();
+        const bool   handleAsioBuffer = (streamStatus == c_ioSteady) && asioReady && (m_outputRequireZeroFill == 0) && !IsFirstWakeUp();
+        const bool   initializing = asioReady && asioBuffer->IsInitialized();
+        if (initializing)
         {
             m_asioReadyPosition = 0LL;
             m_outputAsioBufferedPosition = 0LL;
             m_inputAsioBufferedPosition = 0LL;
+            lastAsioNotifyPCUs = 0;
+            asioNotifyCount = 0;
+            outputReadyInThisPeriod = false;
+            outputReadyDelayUs = 0;
+            prevAsioMeasuredPeriodUs = 0;
+        }
+
+        if ((InterlockedExchange(&m_overloadDetected, FALSE) != FALSE) && handleAsioBuffer)
+        {
+            asioBuffer->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
         }
 
         LONGLONG playReadyPosition = {0};
-        if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecBufferReady())
+        if (asioReady)
         {
-            m_asioReadyPosition += m_audioIsochronousEngine->GetAsioBufferObject()->UpdateReadyPosition();
+            const ULONG period = asioBuffer->GetBufferPeriod();
+            m_asioReadyPosition += asioBuffer->UpdateReadyPosition();
 
-            if (m_audioIsochronousEngine->GetAsioBufferObject()->IsUserSpaceThreadOutputReady())
+            if (asioBuffer->IsUserSpaceThreadOutputReady())
             {
 
-                playReadyPosition = m_asioReadyPosition + (m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod() * 2);
-                if (!outputReadyInThisPeriod)
+                playReadyPosition = m_asioReadyPosition + (period * 2);
+                // OutputReady can still belong to the previous buffer while the host is waking up.
+                if (!outputReadyInThisPeriod && lastAsioNotifyPCUs && (m_asioReadyPosition >= asioNotifyCount * period) && (currentTimePCUs > lastAsioNotifyPCUs))
                 {
                     outputReadyInThisPeriod = true;
-                    prevClientProcessingTimeUs = curClientProcessingTimeUs;
-                    curClientProcessingTimeUs = m_asioElapsedTimeUs;
-                    LONG thresholdUs = (LONG)((m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod()) * 1000000 / m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleRate) + 1500;
-                    if (curClientProcessingTimeUs > thresholdUs)
+                    outputReadyDelayUs = (LONG)min(currentTimePCUs - lastAsioNotifyPCUs, MAXLONG);
+                    const LONG thresholdUs = (LONG)(period * 1000000LL / m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.SampleRate) + 1500;
+                    if (outputReadyDelayUs > thresholdUs)
                     {
-                        TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "dropout detected. long client processing time %d us, threshold %d us", curClientProcessingTimeUs, thresholdUs);
-                        m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
-                        deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedLongClientProcessingTime, curClientProcessingTimeUs - thresholdUs);
+                        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Time to observe ASIO output ready %d us, threshold %d us", outputReadyDelayUs, thresholdUs);
+                        deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::OutputReadyDelay, outputReadyDelayUs);
                     }
                 }
             }
             else
             {
-                playReadyPosition = m_asioReadyPosition + m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod();
+                playReadyPosition = m_asioReadyPosition + period;
             }
         }
 
-        // Analyze and decide which packets to use.
-        // The determined packet will be recorded in StreamObject::m_inputEstimatedPacket.
-        DeterminePacket(inCompletedPacket, usbBusTimeDiff, basePacketsPerIrp, basePacketsPerMs);
+        const bool asioInputPrimed = handleAsioBuffer && !initializing && hasInputIsochronousInterface && (safetyOffsetApplied || !hasOutputIsochronousInterface);
 
-        // Counts packets for which isochronous IN processing has been completed and creates a list.
-        // The created list is stored in inBuffer, and if there is a remainder (inputRemainder) from the previous thread wakeup, it is allocated to the beginning of that list.
-        bool             inProcessRemainder = CreateCompletedInputPacketList(m_inputBuffers, &inRemainder, inputPacketsPerIrp, numIrp);
+        // The USB clock can't subdivide a 1 ms transfer. Holding completed
+        // input for another tick delays duplex playback, especially after
+        // short IN packets at a rate change. Keep ASIO's initial fill intact.
+        const bool useCompletedInput = (streamStatus == c_ioSteady) && hasInputIsochronousInterface && hasOutputIsochronousInterface &&
+                                       (basePacketsPerIrp == basePacketsPerMs) && (asioInputPrimed || !asioReady) &&
+                                       (inCompletedPacket * outputPacketsPerMs == outCompletedPacket * inputPacketsPerMs);
+        DeterminePacket(inCompletedPacket, usbBusTimeDiff, basePacketsPerIrp, basePacketsPerMs, useCompletedInput);
+
         ULONG            inBuffersCount = 0;
         ULONG            outBuffersCount = 0;
         PacketLoopReason inLoopExitReason = PacketLoopReason::ContinueLoop;
         PacketLoopReason outLoopExitReason = PacketLoopReason::ContinueLoop;
 
+        if (!asioInputPrimed)
+        {
+            inputCursor.MissingBytes = 0;
+            outputCursor.MissingBytes = 0;
+            ringLoss = RingLoss::None;
+        }
+        else
+        {
+            // IN data survives until its slot is filled again. In duplex,
+            // OUT must already be mixed when its transfer completes.
+            const LONGLONG oldestInput = inCompletedPacket - inputPacketsPerIrp * numIrp;
+            const LONGLONG nextInput = inputCursor.NextPacket(m_inputProcessedPacket);
+            const LONGLONG nextOutput = outputCursor.NextPacket(m_outputProcessedPacket);
+            const bool overrun = inputCursor.Expire(oldestInput, snapshot.ExpiredInputBytes, m_inputProcessedPacket);
+            const bool underrun = hasOutputIsochronousInterface && outputCursor.Expire(outCompletedPacket, snapshot.ExpiredOutputBytes, m_outputProcessedPacket);
+            if ((ringLoss != RingLoss::Confirmed) && (overrun || underrun))
+            {
+                if (underrun)
+                {
+                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "USB output underrun: next packet %lld, completed %lld, missing %lld bytes", nextOutput, outCompletedPacket, outputCursor.MissingBytes);
+                }
+                if (overrun)
+                {
+                    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "USB input overrun: next packet %lld, oldest %lld, missing %lld bytes", nextInput, oldestInput, inputCursor.MissingBytes);
+                }
+                deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::BufferOverrun, toULONG(underrun ? IsoDirection::Out : IsoDirection::In));
+                if (ringLoss == RingLoss::None)
+                {
+                    asioBuffer->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
+                }
+                ringLoss = RingLoss::Confirmed;
+            }
+            else if ((ringLoss != RingLoss::None) && inputCursor.HasTransferInHand(m_inputProcessedPacket, oldestInput, inputPacketsPerIrp) &&
+                     (!hasOutputIsochronousInterface || outputCursor.HasTransferInHand(m_outputProcessedPacket, outCompletedPacket, outputPacketsPerIrp)))
+            {
+                ringLoss = RingLoss::None;
+            }
+        }
+
+        IsoCaptureTime missingInput{};
         if (isProcessIo)
         {
-            // Count the number of packets on input up to the boundary of the ASIO buffer.
-            // If the ASIO Buffer boundary is found in the middle of the packet, the packet to be processed the next time the thread wakes up is recorded in inputRemainder, and this search process exits.
-            while (inBuffersCount < (inputPacketsPerIrp * numIrp))
+            if (inputCursor.MissingBytes)
+            {
+                // Silence covers the retired audio, not the new data in the same slots.
+                const auto & properties = m_audioIsochronousEngine->GetAudioStreamPropertySet();
+                missingInput.EndQpc = snapshot.ExpiredInputQpc;
+                missingInput.Bytes = (ULONG)min(inputCursor.MissingBytes, MAXULONG);
+                const ULONG frames = missingInput.Bytes / properties.InputProperty.BytesPerBlock;
+                missingInput.PeriodQpc = frames * (ULONGLONG)deviceContext->PerformanceCounterFrequency.QuadPart / properties.AudioProperty.SampleRate;
+                const LONGLONG ready = m_asioReadyPosition + asioBuffer->GetBufferPeriod();
+                inBuffersCount = PrepareExpiredPackets(true, inputCursor, m_inputAsioBufferedPosition, ready, inputPacketsPerIrp);
+            }
+            if (outputCursor.MissingBytes)
+            {
+                outBuffersCount = PrepareExpiredPackets(false, outputCursor, m_outputAsioBufferedPosition, playReadyPosition, outputPacketsPerIrp);
+            }
+            // A host buffer boundary can split the same USB packet more than once.
+            while (!inputCursor.MissingBytes && (inBuffersCount < (inputPacketsPerIrp * numIrp)))
             {
                 ULONG inOffsetFrame = m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame;
 
@@ -1908,50 +2024,32 @@ void StreamObject::MixingEngineThreadMain(
                     break;
                 }
 
-                if (handleAsioBuffer && hasInputIsochronousInterface)
+                LONGLONG creditBytes = MAXULONG;
+                if (handleAsioBuffer)
                 {
-                    //
-                    // The ready position comes from the ASIO client, so it can be far ahead of the buffered position.
-                    // Compute in 64 bits so the values can't wrap; they are only narrowed below when smaller than the packet.
-                    //
-                    LONGLONG asioRemainSamples = (m_asioReadyPosition + m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod()) - m_inputAsioBufferedPosition;
-                    LONGLONG asioRemainBytes = asioRemainSamples * (LONGLONG)m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock;
-
-                    // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - asio remain samples %d, asio ready position %lld, asio buffer period %u, asio buffered position out %lld, in %lld", asioRemainSamples, m_asioReadyPosition, m_audioIsochronousEngine->GetAsioBufferObject()->GetBufferPeriod(), m_outputAsioBufferedPosition, m_inputAsioBufferedPosition);
+                    const LONGLONG asioRemainSamples = (m_asioReadyPosition + asioBuffer->GetBufferPeriod()) - m_inputAsioBufferedPosition;
                     if (asioRemainSamples <= 0)
                     {
-                        // No more ASIO buffers to process
                         inLoopExitReason = PacketLoopReason::ExitLoopNoMoreAsioBuffers;
                         break;
                     }
-                    if (asioRemainBytes < (LONGLONG)m_inputBuffers[inBuffersCount].Length)
-                    {
-                        // ASIO buffer boundary reached
-                        inRemainder.Irp = m_inputBuffers[inBuffersCount].Irp;
-                        inRemainder.Packet = m_inputBuffers[inBuffersCount].Packet;
-                        inRemainder.PacketId = m_inputBuffers[inBuffersCount].PacketId;
-                        inRemainder.Length = m_inputBuffers[inBuffersCount].Length - (ULONG)asioRemainBytes;
-                        inRemainder.Buffer = m_inputBuffers[inBuffersCount].Buffer;
-                        inRemainder.TransferObject = m_inputBuffers[inBuffersCount].TransferObject;
-                        inRemainder.Offset = (ULONG)asioRemainBytes;
-                        m_inputBuffers[inBuffersCount].Length = (ULONG)asioRemainBytes;
-                    }
-                    else
-                    {
-                        inRemainder.Buffer = nullptr;
-                    }
-                    m_inputAsioBufferedPosition += m_inputBuffers[inBuffersCount].Length / m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock;
+                    creditBytes = min(asioRemainSamples, MAXULONG) * (LONGLONG)m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock;
                 }
-                else
+                auto & buffer = m_inputBuffers[inBuffersCount];
+                if (!GetPacketBuffer(true, buffer, inputPacketsPerIrp, inputCursor.Offset, asioInputPrimed))
                 {
-                    inRemainder.Buffer = nullptr;
+                    inLoopExitReason = PacketLoopReason::ExitLoopPacketUnavailable;
+                    break;
                 }
-
-                if (inBuffersCount != 0 || !inProcessRemainder)
+                if (!inputCursor.Offset)
                 {
                     IncrementInputProcessedPacket();
                 }
-
+                buffer.Length = inputCursor.Take(buffer.Length, creditBytes);
+                if (handleAsioBuffer)
+                {
+                    m_inputAsioBufferedPosition += buffer.Length / m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock;
+                }
                 if (m_inputBuffers[inBuffersCount].Length > (m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.MaxSamplesPerPacket * m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock))
                 {
                     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "IN buffer %u packet size %u exceeded max", inBuffersCount, m_inputBuffers[inBuffersCount].Length);
@@ -1959,7 +2057,7 @@ void StreamObject::MixingEngineThreadMain(
                 ++inBuffersCount;
                 ++inBuffersTotalCount;
 
-                if (inRemainder.Buffer != nullptr)
+                if (inputCursor.Offset)
                 {
                     // Exit loop if ASIO buffer boundary is reached
                     inLoopExitReason = PacketLoopReason::ExitLoopAtAsioBoundary;
@@ -1968,23 +2066,29 @@ void StreamObject::MixingEngineThreadMain(
             }
             ReportPacketLoopReason("IN loop", inLoopExitReason);
 
-            ULONG outProcessRemainder = 0;
+            LONGLONG startupTarget = 0;
+            if (!safetyOffsetApplied && hasOutputIsochronousInterface)
+            {
+                const auto & latency = m_audioIsochronousEngine->GetUsbLatency();
+                const ULONG  offsets = latency.InputOffsetFrame + latency.OutputOffsetFrame;
+                if (hasInputIsochronousInterface && !asioReady)
+                {
+                    const LONGLONG inputFrame = m_inputProcessedPacket << (inputInterval - 1);
+                    const ULONG    framesPerIrp = outputPacketsPerIrp << (outputInterval - 1);
+                    startupTarget = IsoPacketCursor::WindowsOutputTarget(inputFrame, framesPerIrp, numIrp, offsets);
+                }
+                else
+                {
+                    startupTarget = offsets + (asioBuffer != nullptr ? 1 : 2) * outputPacketsPerIrp;
+                }
+            }
 
-            while (outBuffersCount < (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp)
+            while (!outputCursor.MissingBytes && (outBuffersCount < (c_maxIrpNumber - 1) * outputPacketsPerIrp))
             {
                 if (!safetyOffsetApplied)
                 {
-                    ULONGLONG outAdjustedBuffersCount = (outBuffersTotalCount << (outputInterval - 1));
-
-                    ULONG safetyOffsetFrame = m_audioIsochronousEngine->GetAsioBufferObject() != nullptr ? (m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame) : (outputPacketsPerIrp + m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame);
-                    // The buffer has not yet been processed by this thread.
-                    ULONG dpcOffset = outputPacketsPerIrp;
-
-                    // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - outAdjustedBuffersCount %llu, dpcOffset %lu, InputOffsetFrame %lu, safetyOffsetFrame %lu, %!bool!", outAdjustedBuffersCount, dpcOffset, m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame, safetyOffsetFrame, (outAdjustedBuffersCount >= (dpcOffset + m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame + safetyOffsetFrame)));
-
-                    if (outAdjustedBuffersCount >= (dpcOffset + m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame + safetyOffsetFrame))
+                    if ((m_outputProcessedPacket << (outputInterval - 1)) >= startupTarget)
                     {
-                        // Exit the loop after processing a safety offset
                         outLoopExitReason = PacketLoopReason::ExitLoopAfterSafetyOffset;
                         safetyOffsetApplied = true;
                         break;
@@ -2025,7 +2129,7 @@ void StreamObject::MixingEngineThreadMain(
                 if (hasInputIsochronousInterface)
                 {
                     // input enable
-                    ULONG outLimit = (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp;
+                    ULONG outLimit = (c_maxIrpNumber - 1) * outputPacketsPerIrp;
                     if (IsOutputPacketOverlapWithEstimatePosition(outLimit, inputInterval, outputInterval))
                     {
                         // Prevents OUT processing from going around once the buffer and reaching the currently processed position
@@ -2043,52 +2147,44 @@ void StreamObject::MixingEngineThreadMain(
                         break;
                     }
                 }
-                outProcessRemainder = CreateCompletedOutputPacketList(m_outputBuffers, &outRemainder, outBuffersCount, outputPacketsPerIrp, numIrp);
-
-                if (handleAsioBuffer && hasOutputIsochronousInterface)
+                LONGLONG creditBytes = MAXULONG;
+                if (handleAsioBuffer)
                 {
-                    // Computed in 64 bits for the same reason as asioRemainBytes on the input side.
-                    LONGLONG asioRemain = (playReadyPosition - m_outputAsioBufferedPosition) * (LONGLONG)m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;
+                    const LONGLONG asioRemainSamples = playReadyPosition - m_outputAsioBufferedPosition;
+                    if (asioRemainSamples <= 0)
                     {
-                        if (asioRemain <= 0)
-                        {
-                            // No more ASIO buffers to process
-                            outLoopExitReason = PacketLoopReason::ExitLoopNoMoreAsioBuffers;
-                            break;
-                        }
-                        if (asioRemain < (LONGLONG)m_outputBuffers[outBuffersCount].Length)
-                        {
-                            // ASIO buffer boundary reached
-                            outRemainder.Irp = m_outputBuffers[outBuffersCount].Irp;
-                            outRemainder.Packet = m_outputBuffers[outBuffersCount].Packet;
-                            outRemainder.PacketId = m_outputBuffers[outBuffersCount].PacketId;
-                            outRemainder.Length = m_outputBuffers[outBuffersCount].Length - (ULONG)asioRemain;
-                            outRemainder.Buffer = m_outputBuffers[outBuffersCount].Buffer;
-                            outRemainder.TransferObject = m_outputBuffers[outBuffersCount].TransferObject;
-                            outRemainder.Offset = (ULONG)asioRemain;
-                            m_outputBuffers[outBuffersCount].Length = (ULONG)asioRemain;
-                        }
-                        else
-                        {
-                            outRemainder.Buffer = nullptr;
-                        }
+                        outLoopExitReason = PacketLoopReason::ExitLoopNoMoreAsioBuffers;
+                        break;
                     }
-                    m_outputAsioBufferedPosition += m_outputBuffers[outBuffersCount].Length / m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;
+                    creditBytes = min(asioRemainSamples, MAXULONG) * (LONGLONG)m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;
                 }
-                else
+                auto & buffer = m_outputBuffers[outBuffersCount];
+                if (!GetPacketBuffer(false, buffer, outputPacketsPerIrp, outputCursor.Offset, asioInputPrimed))
                 {
-                    outRemainder.Buffer = nullptr;
+                    outLoopExitReason = PacketLoopReason::ExitLoopPacketUnavailable;
+                    break;
                 }
-
-                if (outBuffersCount != 0 || !outProcessRemainder)
+                // Test the first actual write, not a wake while waiting for host credit.
+                if (asioInputPrimed && (ringLoss == RingLoss::None) && !outBuffersCount && buffer.Length &&
+                    outputCursor.PastOutputDeadline(m_outputProcessedPacket, outCompletedPacket, outputPacketsPerIrp, outputPacketUs, snapshot.OutputTimeUs, currentTimePCUs))
+                {
+                    TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "Estimated ASIO output underrun at sample %lld: next packet %lld, completed %lld, elapsed %llu us", m_outputAsioBufferedPosition, outputCursor.NextPacket(m_outputProcessedPacket), outCompletedPacket, currentTimePCUs - snapshot.OutputTimeUs);
+                    asioBuffer->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
+                    ringLoss = RingLoss::Estimated;
+                }
+                if (!outputCursor.Offset)
                 {
                     IncrementOutputProcessedPacket();
                 }
-
+                buffer.Length = outputCursor.Take(buffer.Length, creditBytes);
+                if (handleAsioBuffer)
+                {
+                    m_outputAsioBufferedPosition += buffer.Length / m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;
+                }
                 ++outBuffersCount;
                 ++outBuffersTotalCount;
 
-                if (outRemainder.Buffer != nullptr)
+                if (outputCursor.Offset)
                 {
                     // Exit loop if ASIO buffer boundary is reached
                     outLoopExitReason = PacketLoopReason::ExitLoopAtAsioBoundary;
@@ -2097,21 +2193,19 @@ void StreamObject::MixingEngineThreadMain(
             }
             ReportPacketLoopReason("OUT loop", outLoopExitReason);
         }
-        m_audioIsochronousEngine->ReleaseAsioWaitLock();
-
-        if (inBuffersCount == 0)
+        if (hasInputIsochronousInterface && !handleAsioBuffer && (inBuffersCount == 0))
         {
             LONG inProcessPeriodUs = (LONG)(currentTimePCUs - lastInProcessedPCUs);
             if ((lastInProcessedPCUs != 0) && (inProcessPeriodUs > (LONG)(m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * numIrp + m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.FirstPacketLatency) * 1000))
             {
                 // If the IN has not been processed for a long period of time, perform a bus reset.
                 TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "Thread interval (%uus) exceeded IRP cycle time (%uus) on first buffer, last loop exit reason in %u, out %u.", inProcessPeriodUs, (m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * numIrp) * 1000, static_cast<ULONG>(inLoopExitReason), static_cast<ULONG>(outLoopExitReason));
-                // RecoverTransferError(StreamObject->DeviceObject, StreamObject);
+                m_audioIsochronousEngine->ReleaseAsioWaitLock();
                 break;
             }
             if ((GetStreamStatuses() != c_ioStreaming) ||
                 (m_inputTransferObject[0]->GetLockDelayCount() != 0) ||
-                (m_outputTransferObject[0]->GetLockDelayCount() != 0))
+                (hasOutputIsochronousInterface && (m_outputTransferObject[0]->GetLockDelayCount() != 0)))
             {
                 lastInProcessedPCUs = currentTimePCUs;
             }
@@ -2121,34 +2215,18 @@ void StreamObject::MixingEngineThreadMain(
             lastInProcessedPCUs = currentTimePCUs;
         }
 
-        // Dropout Detection
-        ULONG outMinOffsetFrame = m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame;
-        if (outMinOffsetFrame >= (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp)
-        {
-            outMinOffsetFrame = ((m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp) - 1;
-        }
-
-        ULONG dpcOffset = outputPacketsPerIrp;
-        LONG  safetyOffset = (LONG)(m_outputProcessedPacket - m_inputProcessedPacket) - (LONG)m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame - (LONG)(dpcOffset);
-        m_audioIsochronousEngine->AcquireAsioWaitLock();
-        if (safetyOffset < (LONG)(outMinOffsetFrame) &&
-            (m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecHeaderRegistered() &&
-            (hasOutputIsochronousInterface && hasInputIsochronousInterface))
-        {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "dropout detected. Safety offset %d, minimum offset frame %d", safetyOffset, outMinOffsetFrame);
-            m_audioIsochronousEngine->GetAsioBufferObject()->SetRecDeviceStatus(DeviceStatuses::OverloadDetected);
-            deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedSafetyOffset, 0);
-        }
-
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - In buffers count %u, ioStable 0x%x, inLoopExitReason %u", inBuffersCount, static_cast<ULONG>(streamStatus), static_cast<ULONG>(inLoopExitReason));
         if ((streamStatus == c_ioSteady) && hasInputIsochronousInterface)
         {
             for (ULONG bufIndex = 0; bufIndex < inBuffersCount; ++bufIndex)
             {
-                // ULONG length = m_inputBuffers[bufIndex].length;
-                if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && handleAsioBuffer)
+                if (!m_inputBuffers[bufIndex].Length)
                 {
-                    m_audioIsochronousEngine->GetAsioBufferObject()->CopyToAsioFromInputData(
+                    continue;
+                }
+                if (handleAsioBuffer)
+                {
+                    asioBuffer->CopyToAsioFromInputData(
                         m_inputBuffers[bufIndex].Buffer + m_inputBuffers[bufIndex].Offset,
                         m_inputBuffers[bufIndex].Length,
                         m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock,
@@ -2169,7 +2247,7 @@ void StreamObject::MixingEngineThreadMain(
                                 m_inputBuffers[bufIndex].Buffer + m_inputBuffers[bufIndex].Offset,
                                 m_inputBuffers[bufIndex].Length,
                                 m_inputBuffers[bufIndex].TotalProcessedBytesSoFar,
-                                m_inputBuffers[bufIndex].TransferObject,
+                                m_inputBuffers[bufIndex].TransferObject ? m_inputBuffers[bufIndex].TransferObject->GetCaptureTime() : missingInput,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerSample /* ex: 3 */,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.ValidBitsPerSample /* ex: 24*/,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.UsbChannels
@@ -2189,6 +2267,10 @@ void StreamObject::MixingEngineThreadMain(
             for (ULONG bufIndex = 0; bufIndex < outBuffersCount; ++bufIndex)
             {
                 ULONG  transferSize = m_outputBuffers[bufIndex].Length;
+                if (!transferSize)
+                {
+                    continue;
+                }
                 PUCHAR outBufferStart = m_outputBuffers[bufIndex].Buffer + m_outputBuffers[bufIndex].Offset;
                 ULONG  outChannels = m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.UsbChannels;
                 ULONG  samples = transferSize / bytesPerBlock;
@@ -2198,9 +2280,9 @@ void StreamObject::MixingEngineThreadMain(
                 StreamObject::ClearOutputBuffer(m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.CurrentSampleFormat, outBufferStart, outChannels, bytesPerBlock, samples);
                 if (streamStatus == c_ioSteady)
                 {
-                    if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && handleAsioBuffer)
+                    if (handleAsioBuffer)
                     {
-                        if (!NT_SUCCESS(m_audioIsochronousEngine->GetAsioBufferObject()->CopyFromAsioToOutputData(
+                        if (!NT_SUCCESS(asioBuffer->CopyFromAsioToOutputData(
                                 outBufferStart,
                                 transferSize,
                                 bytesPerBlock,
@@ -2223,7 +2305,6 @@ void StreamObject::MixingEngineThreadMain(
                                     deviceIndex,
                                     outBufferStart,
                                     transferSize,
-                                    m_outputBuffers[bufIndex].TotalProcessedBytesSoFar,
                                     m_outputBuffers[bufIndex].TransferObject,
                                     m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerSample /* ex: 3 */,
                                     m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.ValidBitsPerSample /* ex: 24*/,
@@ -2236,14 +2317,13 @@ void StreamObject::MixingEngineThreadMain(
                 }
             }
         }
-        if ((m_audioIsochronousEngine->GetAsioBufferObject() != nullptr) && m_audioIsochronousEngine->GetAsioBufferObject()->IsRecBufferReady())
+        if (asioReady)
         {
-            if (m_audioIsochronousEngine->GetAsioBufferObject()->EvaluatePositionAndNotifyIfNeeded(currentTimePCUs, lastAsioNotifyPCUs, asioNotifyCount, prevAsioMeasuredPeriodUs, curClientProcessingTimeUs, curAsioMeasuredPeriodUs, hasInputIsochronousInterface, hasOutputIsochronousInterface))
+            if (asioBuffer->EvaluatePositionAndNotifyIfNeeded(currentTimePCUs, lastAsioNotifyPCUs, asioNotifyCount, prevAsioMeasuredPeriodUs, outputReadyDelayUs, curAsioMeasuredPeriodUs, hasInputIsochronousInterface, hasOutputIsochronousInterface))
             {
-                m_asioElapsedTimeUs = 0;
+                outputReadyDelayUs = 0;
                 prevAsioMeasuredPeriodUs = curAsioMeasuredPeriodUs;
                 lastAsioNotifyPCUs = currentTimePCUs;
-                outputReadyInPrevPeriod = outputReadyInThisPeriod;
                 outputReadyInThisPeriod = false;
                 ++asioNotifyCount;
             }
@@ -2276,10 +2356,8 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
     const ULONG     outputPacketsPerMs = m_deviceContext->FramesPerMs >> (outputInterval - 1);
     const ULONG     inputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * inputPacketsPerMs;
     const ULONG     outputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * outputPacketsPerMs;
-    const ULONG     numIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber;
+    const ULONG     numIrp = c_maxIrpNumber;
     bool            safetyOffsetApplied = false;
-    BUFFER_PROPERTY inRemainder{};
-    BUFFER_PROPERTY outRemainder{};
     ULONGLONG       lastInProcessedPCUs = 0ULL;
     LARGE_INTEGER   timerExpired = {0};
     LONGLONG        inBuffersTotalCount = 0ULL;
@@ -2305,9 +2383,6 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
 
         if (!IsMixingEngineThreadReady())
         {
-            //
-            // Ignore overloads detected in the DPC before the mixing engine thread is ready.
-            //
             continue;
         }
 
@@ -2327,23 +2402,6 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
 
         ULONG pcDiffUs = static_cast<ULONG>(GetWakeUpDiffPCUs());
 
-        LONG inElapsedTimeAfterDpc = 0;
-
-        if (hasInputIsochronousInterface)
-        {
-            inElapsedTimeAfterDpc = (LONG)((LONGLONG)currentTimePCUs - m_inputIsoRequestCompletionTime.LastTimeUs);
-        }
-        else
-        {
-            inElapsedTimeAfterDpc = (LONG)((LONGLONG)currentTimePCUs - m_outputIsoRequestCompletionTime.LastTimeUs);
-        }
-
-        //
-        // Overloads detected in CompleteRequest() (DISPATCH_LEVEL) are reported only to the ASIO client.
-        // There is no ASIO client in this path, so discard the flag here.
-        //
-        InterlockedExchange(&m_overloadDetected, FALSE); // clear only
-
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control
         ULONG usbBusTimeCurrent = GetCurrentFrame(deviceContext);
@@ -2351,20 +2409,18 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
         // Guess USB bus time so that you can respond even if the obtained USB bus time is an abnormal value.
         ULONG usbBusTimeDiff = EstimateUSBBusTime(usbBusTimeCurrent, pcDiffUs);
 
-        UpdateElapsedTimeUs(pcDiffUs);
-
         LONGLONG inCompletedPacket = 0LL;  // IN Number of packets that have been transferred isochronous
         LONGLONG outCompletedPacket = 0LL; // OUT Number of packets that have been transferred isochronous
         GetCompletedPacket(inCompletedPacket, outCompletedPacket);
-        // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - in completed packet, out completed packet %llu, %lld", inCompletedPacket, outCompletedPacket);
+        if ((streamStatus == c_ioSteady) && safetyOffsetApplied && hasInputIsochronousInterface && hasOutputIsochronousInterface)
+        {
+            CheckOutputLead(outCompletedPacket, m_outputProcessedPacket, outputInterval);
+        }
 
         // Analyze and decide which packets to use.
         // The determined packet will be recorded in StreamObject::m_inputEstimatedPacket.
         DeterminePacket(inCompletedPacket, usbBusTimeDiff, inputPacketsPerIrp, inputPacketsPerMs);
 
-        // Counts packets for which isochronous IN processing has been completed and creates a list.
-        // The created list is stored in inBuffer, and if there is a remainder (inputRemainder) from the previous thread wakeup, it is allocated to the beginning of that list.
-        bool             inProcessRemainder = CreateCompletedInputPacketList(m_inputBuffers, &inRemainder, inputPacketsPerIrp, numIrp);
         ULONG            inBuffersCount = 0;
         ULONG            outBuffersCount = 0;
         PacketLoopReason inLoopExitReason = PacketLoopReason::ContinueLoop;
@@ -2383,10 +2439,12 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
                     break;
                 }
 
-                if (inBuffersCount != 0 || !inProcessRemainder)
+                if (!GetPacketBuffer(true, m_inputBuffers[inBuffersCount], inputPacketsPerIrp))
                 {
-                    IncrementInputProcessedPacket();
+                    inLoopExitReason = PacketLoopReason::ExitLoopPacketUnavailable;
+                    break;
                 }
+                IncrementInputProcessedPacket();
 
                 if (m_inputBuffers[inBuffersCount].Length > (m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.MaxSamplesPerPacket * m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock))
                 {
@@ -2394,19 +2452,10 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
                 }
                 ++inBuffersCount;
                 ++inBuffersTotalCount;
-
-                if (inRemainder.Buffer != nullptr)
-                {
-                    // Exit loop if ASIO buffer boundary is reached
-                    inLoopExitReason = PacketLoopReason::ExitLoopAtAsioBoundary;
-                    break;
-                }
             }
             ReportPacketLoopReason("IN loop", inLoopExitReason);
 
-            ULONG outProcessRemainder = 0;
-
-            while (outBuffersCount < (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp)
+            while (outBuffersCount < (c_maxIrpNumber - 1) * outputPacketsPerIrp)
             {
                 if (!safetyOffsetApplied)
                 {
@@ -2461,7 +2510,7 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
                 if (hasInputIsochronousInterface)
                 {
                     // input enable
-                    ULONG outLimit = (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp;
+                    ULONG outLimit = (c_maxIrpNumber - 1) * outputPacketsPerIrp;
                     if (IsOutputPacketOverlapWithEstimatePosition(outLimit, inputInterval, outputInterval))
                     {
                         // Prevents OUT processing from going around once the buffer and reaching the currently processed position
@@ -2479,22 +2528,14 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
                         break;
                     }
                 }
-                outProcessRemainder = CreateCompletedOutputPacketList(m_outputBuffers, &outRemainder, outBuffersCount, outputPacketsPerIrp, numIrp);
-
-                if (outBuffersCount != 0 || !outProcessRemainder)
+                if (!GetPacketBuffer(false, m_outputBuffers[outBuffersCount], outputPacketsPerIrp))
                 {
-                    IncrementOutputProcessedPacket();
-                }
-
-                ++outBuffersCount;
-                ++outBuffersTotalCount;
-
-                if (outRemainder.Buffer != nullptr)
-                {
-                    // Exit loop if ASIO buffer boundary is reached
-                    outLoopExitReason = PacketLoopReason::ExitLoopAtAsioBoundary;
+                    outLoopExitReason = PacketLoopReason::ExitLoopPacketUnavailable;
                     break;
                 }
+                IncrementOutputProcessedPacket();
+                ++outBuffersCount;
+                ++outBuffersTotalCount;
             }
             ReportPacketLoopReason("OUT loop", outLoopExitReason);
         }
@@ -2521,27 +2562,15 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
             lastInProcessedPCUs = currentTimePCUs;
         }
 
-        // Dropout Detection
-        ULONG outMinOffsetFrame = m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame;
-        if (outMinOffsetFrame >= (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp)
-        {
-            outMinOffsetFrame = ((m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp) - 1;
-        }
-
-        ULONG dpcOffset = outputPacketsPerIrp;
-        LONG  safetyOffset = (LONG)(m_outputProcessedPacket - m_inputProcessedPacket) - (LONG)m_audioIsochronousEngine->GetUsbLatency().InputOffsetFrame - (LONG)(dpcOffset);
-        if ((safetyOffset < (LONG)(outMinOffsetFrame)) && (hasOutputIsochronousInterface && hasInputIsochronousInterface))
-        {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "dropout detected. Safety offset %d, minimum offset frame %d", safetyOffset, outMinOffsetFrame);
-            deviceContext->ErrorStatistics->LogErrorOccurrence(ErrorStatus::DropoutDetectedSafetyOffset, 0);
-        }
-
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - In buffers count %u, ioStable 0x%x, inLoopExitReason %u", inBuffersCount, static_cast<ULONG>(streamStatus), static_cast<ULONG>(inLoopExitReason));
         if ((streamStatus == c_ioSteady) && hasInputIsochronousInterface)
         {
             for (ULONG bufIndex = 0; bufIndex < inBuffersCount; ++bufIndex)
             {
-                // ULONG length = m_inputBuffers[bufIndex].length;
+                if (!m_inputBuffers[bufIndex].Length)
+                {
+                    continue;
+                }
                 if (m_audioIsochronousEngine->GetRtPacketObject() != nullptr)
                 {
                     m_audioIsochronousEngine->AcquireStreamEngineWaitLock();
@@ -2555,7 +2584,7 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
                                 m_inputBuffers[bufIndex].Buffer + m_inputBuffers[bufIndex].Offset,
                                 m_inputBuffers[bufIndex].Length,
                                 m_inputBuffers[bufIndex].TotalProcessedBytesSoFar,
-                                m_inputBuffers[bufIndex].TransferObject,
+                                m_inputBuffers[bufIndex].TransferObject->GetCaptureTime(),
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerSample /* ex: 3 */,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.ValidBitsPerSample /* ex: 24*/,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.UsbChannels
@@ -2575,6 +2604,10 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
             for (ULONG bufIndex = 0; bufIndex < outBuffersCount; ++bufIndex)
             {
                 ULONG  transferSize = m_outputBuffers[bufIndex].Length;
+                if (!transferSize)
+                {
+                    continue;
+                }
                 PUCHAR outBufferStart = m_outputBuffers[bufIndex].Buffer + m_outputBuffers[bufIndex].Offset;
                 ULONG  outChannels = m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.UsbChannels;
                 ULONG  samples = transferSize / bytesPerBlock;
@@ -2596,7 +2629,6 @@ void StreamObject::MixingEngineThreadMainWithoutASIO(
                                     deviceIndex,
                                     outBufferStart,
                                     transferSize,
-                                    m_outputBuffers[bufIndex].TotalProcessedBytesSoFar,
                                     m_outputBuffers[bufIndex].TransferObject,
                                     m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerSample /* ex: 3 */,
                                     m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.ValidBitsPerSample /* ex: 24*/,
@@ -2633,8 +2665,7 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
     const ULONG     inputInterval = m_audioIsochronousEngine->GetInputInterfaceAndPipe().PipeInfo.Interval;
     const ULONG     inputPacketsPerMs = m_deviceContext->FramesPerMs >> (inputInterval - 1);
     const ULONG     inputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * inputPacketsPerMs;
-    const ULONG     numIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber;
-    BUFFER_PROPERTY inRemainder{};
+    const ULONG     numIrp = c_maxIrpNumber;
     ULONGLONG       lastInProcessedPCUs = 0ULL;
     LARGE_INTEGER   timerExpired = {0};
     LONGLONG        inBuffersTotalCount = 0ULL;
@@ -2658,9 +2689,6 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
 
         if (!IsMixingEngineThreadReady())
         {
-            //
-            // Ignore overloads detected in the DPC before the mixing engine thread is ready.
-            //
             continue;
         }
 
@@ -2680,20 +2708,12 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
 
         ULONG pcDiffUs = static_cast<ULONG>(GetWakeUpDiffPCUs());
 
-        //
-        // Overloads detected in CompleteRequest() (DISPATCH_LEVEL) are reported only to the ASIO client.
-        // There is no ASIO client in this path, so discard the flag here.
-        //
-        InterlockedExchange(&m_overloadDetected, FALSE); // clear only
-
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control
         ULONG usbBusTimeCurrent = GetCurrentFrame(deviceContext);
 
         // Guess USB bus time so that you can respond even if the obtained USB bus time is an abnormal value.
         ULONG usbBusTimeDiff = EstimateUSBBusTime(usbBusTimeCurrent, pcDiffUs);
-
-        UpdateElapsedTimeUs(pcDiffUs);
 
         LONGLONG inCompletedPacket = 0LL; // IN Number of packets that have been transferred isochronous
         GetCompletedPacket(true, inCompletedPacket);
@@ -2703,9 +2723,6 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
         // The determined packet will be recorded in StreamObject::m_inputEstimatedPacket.
         DeterminePacket(inCompletedPacket, usbBusTimeDiff, inputPacketsPerIrp, inputPacketsPerMs);
 
-        // Counts packets for which isochronous IN processing has been completed and creates a list.
-        // The created list is stored in inBuffer, and if there is a remainder (inputRemainder) from the previous thread wakeup, it is allocated to the beginning of that list.
-        bool             inProcessRemainder = CreateCompletedInputPacketList(m_inputBuffers, &inRemainder, inputPacketsPerIrp, numIrp);
         ULONG            inBuffersCount = 0;
         PacketLoopReason inLoopExitReason = PacketLoopReason::ContinueLoop;
 
@@ -2722,10 +2739,12 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
                     break;
                 }
 
-                if (inBuffersCount != 0 || !inProcessRemainder)
+                if (!GetPacketBuffer(true, m_inputBuffers[inBuffersCount], inputPacketsPerIrp))
                 {
-                    IncrementInputProcessedPacket();
+                    inLoopExitReason = PacketLoopReason::ExitLoopPacketUnavailable;
+                    break;
                 }
+                IncrementInputProcessedPacket();
 
                 if (m_inputBuffers[inBuffersCount].Length > (m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.MaxSamplesPerPacket * m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerBlock))
                 {
@@ -2733,13 +2752,6 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
                 }
                 ++inBuffersCount;
                 ++inBuffersTotalCount;
-
-                if (inRemainder.Buffer != nullptr)
-                {
-                    // Exit loop if ASIO buffer boundary is reached
-                    inLoopExitReason = PacketLoopReason::ExitLoopAtAsioBoundary;
-                    break;
-                }
             }
             ReportPacketLoopReason("IN loop", inLoopExitReason);
         }
@@ -2770,7 +2782,10 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
         {
             for (ULONG bufIndex = 0; bufIndex < inBuffersCount; ++bufIndex)
             {
-                // ULONG length = m_inputBuffers[bufIndex].length;
+                if (!m_inputBuffers[bufIndex].Length)
+                {
+                    continue;
+                }
                 if (m_audioIsochronousEngine->GetRtPacketObject() != nullptr)
                 {
                     m_audioIsochronousEngine->AcquireStreamEngineWaitLock();
@@ -2784,7 +2799,7 @@ void StreamObject::MixingEngineInputThreadMainWithoutASIO(
                                 m_inputBuffers[bufIndex].Buffer + m_inputBuffers[bufIndex].Offset,
                                 m_inputBuffers[bufIndex].Length,
                                 m_inputBuffers[bufIndex].TotalProcessedBytesSoFar,
-                                m_inputBuffers[bufIndex].TransferObject,
+                                m_inputBuffers[bufIndex].TransferObject->GetCaptureTime(),
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.BytesPerSample /* ex: 3 */,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.ValidBitsPerSample /* ex: 24*/,
                                 m_audioIsochronousEngine->GetAudioStreamPropertySet().InputProperty.UsbChannels
@@ -2821,10 +2836,7 @@ void StreamObject::MixingEngineOutputThreadMainWithoutASIO(
     const ULONG     outputInterval = m_audioIsochronousEngine->GetOutputInterfaceAndPipe().PipeInfo.Interval;
     const ULONG     outputPacketsPerMs = m_deviceContext->FramesPerMs >> (outputInterval - 1);
     const ULONG     outputPacketsPerIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().ClassicFramesPerIrp * outputPacketsPerMs;
-    const ULONG     numIrp = m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber;
     bool            safetyOffsetApplied = false;
-    BUFFER_PROPERTY inRemainder{};
-    BUFFER_PROPERTY outRemainder{};
     ULONGLONG       lastInProcessedPCUs = 0ULL;
     LARGE_INTEGER   timerExpired = {0};
     LONGLONG        outBuffersTotalCount = 0ULL;
@@ -2862,20 +2874,12 @@ void StreamObject::MixingEngineOutputThreadMainWithoutASIO(
 
         ULONG pcDiffUs = static_cast<ULONG>(GetWakeUpDiffPCUs());
 
-        LONG inElapsedTimeAfterDpc = 0;
-
-        {
-            inElapsedTimeAfterDpc = (LONG)((LONGLONG)currentTimePCUs - m_outputIsoRequestCompletionTime.LastTimeUs);
-        }
-
         // Use WdfUsbTargetDeviceRetrieveCurrentFrameNumber() instead of USB_BUS_INTERFACE_USBDI_V1::QueryBusTime().
         // Use USB bus time for control
         ULONG usbBusTimeCurrent = GetCurrentFrame(deviceContext);
 
         // Guess USB bus time so that you can respond even if the obtained USB bus time is an abnormal value.
         ULONG usbBusTimeDiff = EstimateUSBBusTime(usbBusTimeCurrent, pcDiffUs);
-
-        UpdateElapsedTimeUs(pcDiffUs);
 
         LONGLONG inCompletedPacket = 0LL;  // IN Number of packets that have been transferred isochronous
         LONGLONG outCompletedPacket = 0LL; // OUT Number of packets that have been transferred isochronous
@@ -2886,16 +2890,12 @@ void StreamObject::MixingEngineOutputThreadMainWithoutASIO(
         // The determined packet will be recorded in StreamObject::m_inputEstimatedPacket.
         DeterminePacket(inCompletedPacket, usbBusTimeDiff, outputPacketsPerIrp, outputPacketsPerMs);
 
-        // Counts packets for which isochronous IN processing has been completed and creates a list.
-        // The created list is stored in inBuffer, and if there is a remainder (inputRemainder) from the previous thread wakeup, it is allocated to the beginning of that list.
         ULONG            outBuffersCount = 0;
         PacketLoopReason outLoopExitReason = PacketLoopReason::ContinueLoop;
 
         if (isProcessIo)
         {
-            ULONG outProcessRemainder = 0;
-
-            while (outBuffersCount < (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 1) * outputPacketsPerIrp)
+            while (outBuffersCount < (c_maxIrpNumber - 1) * outputPacketsPerIrp)
             {
                 if (!safetyOffsetApplied)
                 {
@@ -2924,34 +2924,20 @@ void StreamObject::MixingEngineOutputThreadMainWithoutASIO(
                         break;
                     }
                 }
-                outProcessRemainder = CreateCompletedOutputPacketList(m_outputBuffers, &outRemainder, outBuffersCount, outputPacketsPerIrp, numIrp);
-
-                if (outBuffersCount != 0 || !outProcessRemainder)
+                if (!GetPacketBuffer(false, m_outputBuffers[outBuffersCount], outputPacketsPerIrp))
                 {
-                    IncrementOutputProcessedPacket();
-                }
-
-                ++outBuffersCount;
-                ++outBuffersTotalCount;
-
-                if (outRemainder.Buffer != nullptr)
-                {
-                    // Exit loop if ASIO buffer boundary is reached
-                    outLoopExitReason = PacketLoopReason::ExitLoopAtAsioBoundary;
+                    outLoopExitReason = PacketLoopReason::ExitLoopPacketUnavailable;
                     break;
                 }
+                IncrementOutputProcessedPacket();
+                ++outBuffersCount;
+                ++outBuffersTotalCount;
             }
             ReportPacketLoopReason("OUT loop", outLoopExitReason);
         }
 
         {
             lastInProcessedPCUs = currentTimePCUs;
-        }
-
-        ULONG outMinOffsetFrame = m_audioIsochronousEngine->GetUsbLatency().OutputOffsetFrame;
-        if (outMinOffsetFrame >= (m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp)
-        {
-            outMinOffsetFrame = ((m_audioIsochronousEngine->GetAudioStreamPropertySet().InternalParameters.MaxIrpNumber - 2) * outputPacketsPerIrp) - 1;
         }
 
         ULONG bytesPerBlock = m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerBlock;
@@ -2963,6 +2949,10 @@ void StreamObject::MixingEngineOutputThreadMainWithoutASIO(
             for (ULONG bufIndex = 0; bufIndex < outBuffersCount; ++bufIndex)
             {
                 ULONG  transferSize = m_outputBuffers[bufIndex].Length;
+                if (!transferSize)
+                {
+                    continue;
+                }
                 PUCHAR outBufferStart = m_outputBuffers[bufIndex].Buffer + m_outputBuffers[bufIndex].Offset;
                 ULONG  outChannels = m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.UsbChannels;
                 ULONG  samples = transferSize / bytesPerBlock;
@@ -2984,7 +2974,6 @@ void StreamObject::MixingEngineOutputThreadMainWithoutASIO(
                                     deviceIndex,
                                     outBufferStart,
                                     transferSize,
-                                    m_outputBuffers[bufIndex].TotalProcessedBytesSoFar,
                                     m_outputBuffers[bufIndex].TransferObject,
                                     m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.BytesPerSample /* ex: 3 */,
                                     m_audioIsochronousEngine->GetAudioStreamPropertySet().OutputProperty.ValidBitsPerSample /* ex: 24*/,

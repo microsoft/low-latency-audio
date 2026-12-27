@@ -28,14 +28,17 @@ Environment:
 
 enum class ErrorStatus
 {
-    IllegalBusTime = 1,
+    BusTimeEstimate = 1,
     VendorControlFailed,
-    DropoutDetectedInDPC,
-    DropoutDetectedLongClientProcessingTime,
-    DropoutDetectedSafetyOffset,
-    DropoutDetectedCallbackPeriod,
-    DropoutDetectedElapsedTime,
+    MixerWait,
+    OutputReadyDelay,
+    LowOutputLead,
+    NotificationInterval,
+    CompletionGap,
     UrbFailed,
+    AudioPacketLoss,
+    BufferOverrun,
+    Count
 };
 
 enum class DeviceInternalStatuses
@@ -91,9 +94,9 @@ class ErrorStatistics
     ULONG m_deviceStatus{0};
     ULONG m_totalDriverError{0};
     ULONG m_totalBusError{0};
-    ULONG m_driverError[UAC_MAX_DETECTED_ERROR]{};
-    ULONG m_driverErrorOption[UAC_MAX_DETECTED_ERROR]{};
-    ULONG m_busError[UAC_MAX_DETECTED_ERROR]{};
+    ULONG m_driverError[static_cast<int>(ErrorStatus::Count)]{};
+    ULONG m_driverErrorOption[static_cast<int>(ErrorStatus::Count)]{};
+    ULONG m_busError[static_cast<int>(ErrorStatus::Count)]{};
 };
 
 #endif

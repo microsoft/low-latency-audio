@@ -156,7 +156,32 @@ void MixingEngineThread::ThreadMain()
     status = KeWaitForMultipleObjects(ARRAYSIZE(m_startEvents), m_startEvents, WaitAny, Executive, KernelMode, FALSE, nullptr, nullptr);
     IF_TRUE_JUMP((!NT_SUCCESS(status) || (status == STATUS_WAIT_0)), ThreadMain_Exit);
 
-    LONGLONG duetime = 0ll - (LONGLONG)m_classicFramesPerIrp * 10000LL;
+    SetWakeUpTimer(exTimer, 0ll - (LONGLONG)m_classicFramesPerIrp * 10000LL);
+
+    // ======================================================================
+    ASSERT(m_workerThreadFunction != nullptr);
+    m_workerThreadFunction(m_deviceContext, this);
+
+    if (m_processorIndex >= 0)
+    {
+        KeRevertToUserGroupAffinityThread(&m_previousAffinity);
+        m_processorIndex = -1;
+    }
+
+ThreadMain_Exit:
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! exit instance.");
+}
+
+_Use_decl_annotations_
+PAGED_CODE_SEG
+void MixingEngineThread::SetWakeUpTimer(
+    PEX_TIMER exTimer,
+    LONGLONG  dueTime
+)
+{
+    PAGED_CODE();
+
     LONGLONG period = (LONGLONG)m_wakeUpIntervalUs * 10LL;
 
     EXT_SET_PARAMETERS setParameters;
@@ -164,15 +189,45 @@ void MixingEngineThread::ThreadMain()
     ExInitializeSetTimerParameters(&setParameters);
     setParameters.NoWakeTolerance = 10LL * 10LL;
 
-    ExSetTimer(exTimer, duetime, period, &setParameters);
+    ExSetTimer(exTimer, dueTime, period, &setParameters);
+}
 
-    // ======================================================================
-    ASSERT(m_workerThreadFunction != nullptr);
-    m_workerThreadFunction(m_deviceContext, this);
+//
+// Some platforms deliver the USB controller interrupt late when its processor is idle,
+// by several milliseconds on some Arm64 PCs. Running this thread's periodic wake-ups on
+// that processor keeps it out of deep idle while streaming. The timer is set again from
+// the new processor so that it expires there as well.
+//
+_Use_decl_annotations_
+PAGED_CODE_SEG
+void MixingEngineThread::MoveToProcessor(
+    ULONG processorIndex
+)
+{
+    PROCESSOR_NUMBER processorNumber{};
+    GROUP_AFFINITY   affinity{};
 
-ThreadMain_Exit:
+    PAGED_CODE();
 
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! exit instance.");
+    if ((LONG)processorIndex == m_processorIndex)
+    {
+        return;
+    }
+
+    PEX_TIMER exTimer = static_cast<PEX_TIMER>(m_waitEvents[toInt(MixingEngineWaitEventsNumber::TimerEvent)]);
+    if ((exTimer == nullptr) || !NT_SUCCESS(KeGetProcessorNumberFromIndex(processorIndex, &processorNumber)))
+    {
+        return;
+    }
+
+    affinity.Group = processorNumber.Group;
+    affinity.Mask = (KAFFINITY)1 << processorNumber.Number;
+    KeSetSystemGroupAffinityThread(&affinity, (m_processorIndex < 0) ? &m_previousAffinity : nullptr);
+
+    SetWakeUpTimer(exTimer, 0ll - (LONGLONG)m_wakeUpIntervalUs * 10LL);
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "Mixing engine thread moved to processor %u (was %d).", processorIndex, m_processorIndex);
+    m_processorIndex = (LONG)processorIndex;
 }
 
 _Use_decl_annotations_

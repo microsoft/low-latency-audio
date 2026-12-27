@@ -29,6 +29,7 @@ Environment:
 class ContiguousMemory;
 class TransferObject;
 class AudioIsochronousEngine;
+struct IsoCaptureTime;
 
 class RtPacketObject
 {
@@ -113,7 +114,6 @@ class RtPacketObject
         _In_ ULONG                           deviceIndex,
         _Inout_updates_bytes_(length) PUCHAR buffer,
         _In_ ULONG                           length,
-        _In_ ULONG                           totalProcessedBytesSoFar,
         _In_ TransferObject *                transferObject,
         _In_ ULONG                           usbBytesPerSample,
         _In_ ULONG                           usbValidBitsPerSample,
@@ -128,7 +128,7 @@ class RtPacketObject
         _In_reads_bytes_(length) PUCHAR buffer,
         _In_ ULONG                      length,
         _In_ ULONG                      totalProcessedBytesSoFar,
-        _In_ TransferObject *           transferObject,
+        _In_ const IsoCaptureTime &     captureTime,
         _In_ ULONG                      usbBytesPerSample,
         _In_ ULONG                      usbValidBitsPerSample,
         _In_ ULONG                      usbChannels
@@ -144,7 +144,7 @@ class RtPacketObject
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
+    NONPAGED_CODE_SEG
     NTSTATUS
     ResetCurrentPacket(
         _In_ bool  isInput,
@@ -152,7 +152,7 @@ class RtPacketObject
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
-    PAGED_CODE_SEG
+    NONPAGED_CODE_SEG
     NTSTATUS
     GetCapturePacket(
         _In_ ULONG       deviceIndex,
@@ -194,11 +194,19 @@ class RtPacketObject
         ULONGLONG RtPacketPosition{0ULL};
         ULONGLONG RtPacketEstimatedPosition{0ULL};
         ULONG     RtPacketCurrentPacket{0};
-        ULONGLONG LastPacketStartQpcPosition{0ULL};
+        ULONGLONG LastPacketStartQpcPosition{0ULL}; // Start of the packet in progress.
+        ULONGLONG CompletedCaptureStartQpc{0ULL};
         ULONG     UsbChannel{0}; // stereo 2nd stream will be 2
         ULONG     Channels{0};   // Number of channels in Acx Audio
         bool      Pause{false};
     } RT_PACKET_INFO;
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    NONPAGED_CODE_SEG
+    ULONG PublishCapturePacket(
+        _Inout_ RT_PACKET_INFO & packet,
+        _In_ ULONGLONG           startQpc
+    );
 
     const PDEVICE_CONTEXT    m_deviceContext;
     AudioIsochronousEngine * m_audioIsochronousEngine{nullptr};
@@ -219,6 +227,7 @@ class RtPacketObject
     DWORD         m_outputAvgBytesPerSec{0};
 
     WDFWAITLOCK m_rtPacketLock{nullptr};
+    KSPIN_LOCK  m_capturePositionLock{};
 };
 
 #endif

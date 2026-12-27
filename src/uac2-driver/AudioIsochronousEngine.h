@@ -94,7 +94,9 @@ class AudioIsochronousEngine
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     NTSTATUS
-    StartIsoStream();
+    StartIsoStream(
+        _In_ bool startingAsio = false
+    );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
@@ -120,6 +122,13 @@ class AudioIsochronousEngine
         _In_ PWDF_REQUEST_COMPLETION_PARAMS completionParams,
         _In_ StreamObject *                 streamObject,
         _In_ TransferObject *               transferObject
+    );
+
+    __drv_maxIRQL(DISPATCH_LEVEL)
+    NONPAGED_CODE_SEG
+    NTSTATUS DrainIsoCompletions(
+        _In_ StreamObject * streamObject,
+        _In_ IsoDirection   direction
     );
 
     __drv_maxIRQL(DISPATCH_LEVEL)
@@ -841,6 +850,19 @@ class AudioIsochronousEngine
     );
 
   protected:
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    _Requires_lock_held_(m_streamWaitLock)
+    bool MatchesCurrentFormatLocked(
+        _In_ ULONG sampleRate,
+        _In_ ULONG formatType,
+        _In_ ULONG format,
+        _In_ ULONG bytesPerSampleIn,
+        _In_ ULONG validBitsPerSampleIn,
+        _In_ ULONG bytesPerSampleOut,
+        _In_ ULONG validBitsPerSampleOut
+    ) const;
+
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     NTSTATUS IsCurrentDataFormatLocked(

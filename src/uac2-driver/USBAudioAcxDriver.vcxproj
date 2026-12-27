@@ -59,6 +59,8 @@
     <ClInclude Include="Driver.h" />
     <ClInclude Include="ErrorStatistics.h" />
     <ClInclude Include="InterruptDataMessage.h" />
+    <ClInclude Include="IsoCompletionQueue.h" />
+    <ClInclude Include="IsoPacketCursor.h" />
     <ClInclude Include="MixingEngineThread.h" />
     <ClInclude Include="NewDelete.h" />
     <ClInclude Include="Private.h" />

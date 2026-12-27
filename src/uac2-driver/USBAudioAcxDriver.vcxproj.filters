@@ -77,6 +77,12 @@
     <ClInclude Include="StreamObject.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="IsoCompletionQueue.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="IsoPacketCursor.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="MixingEngineThread.h">
       <Filter>Header Files</Filter>
     </ClInclude>
